@@ -2,7 +2,9 @@ import json
 import logging
 import os
 import random
+import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -56,10 +58,11 @@ _LAUNCH_ARGS = [
 ]
 
 _BROWSER_LOCK_KEY = "crawler:browser:lock"
-# Covers the whole night window as a ceiling; released explicitly the
-# moment the session ends, so this TTL only matters if the process is
-# killed hard enough to skip the `finally`.
-_BROWSER_LOCK_TTL_SECONDS = 8 * 60 * 60
+# Short TTL, refreshed by a heartbeat thread while the browser is open:
+# a worker killed hard enough to skip the `finally` stops refreshing, so
+# the lock clears itself within minutes instead of blocking crawls.
+_BROWSER_LOCK_TTL_SECONDS = 5 * 60
+_BROWSER_LOCK_REFRESH_SECONDS = 60
 
 
 def _redis_client():
@@ -89,16 +92,31 @@ def _browser_singleton_lock():
     mistake on this box (an in-memory flag wouldn't span processes).
     """
     client = _redis_client()
-    acquired = client.set(_BROWSER_LOCK_KEY, "1", nx=True, ex=_BROWSER_LOCK_TTL_SECONDS)
+    token = uuid.uuid4().hex
+    acquired = client.set(_BROWSER_LOCK_KEY, token, nx=True, ex=_BROWSER_LOCK_TTL_SECONDS)
     if not acquired:
         raise RuntimeError(
             "A crawler browser session is already running (lock held). "
             "Refusing to start a second Chromium instance on this VPS."
         )
+    released = threading.Event()
+
+    def _heartbeat():
+        while not released.wait(_BROWSER_LOCK_REFRESH_SECONDS):
+            try:
+                client.set(_BROWSER_LOCK_KEY, token, ex=_BROWSER_LOCK_TTL_SECONDS)
+            except redis.RedisError as exc:
+                logger.warning("Could not refresh the browser lock: %s", exc)
+
+    heartbeat = threading.Thread(target=_heartbeat, daemon=True)
+    heartbeat.start()
     try:
         yield
     finally:
-        client.delete(_BROWSER_LOCK_KEY)
+        released.set()
+        heartbeat.join(timeout=5)
+        if client.get(_BROWSER_LOCK_KEY) == token.encode():
+            client.delete(_BROWSER_LOCK_KEY)
 
 
 def _block_unneeded_requests(route, request):
@@ -268,16 +286,17 @@ def throttle_between_pages():
     time.sleep(delay)
 
 
-def wait_for_acceptable_load(check_interval_seconds: float = 5.0):
+def wait_for_acceptable_load(check_interval_seconds: float = 5.0, should_stop=None):
     """
     Self-throttle on top of the systemd cgroup's hard CPUQuota: before
     fetching the next page, if the box's 1-minute load average is
     already above CRAWLER_MAX_LOAD_AVERAGE, sleep and recheck instead
     of adding more load on top of whatever else is running on this
     shared VPS. No-ops on platforms without os.getloadavg() (Windows
-    dev machines) since this only matters on the Linux VPS.
+    dev machines) since this only matters on the Linux VPS. Returns early
+    once should_stop() is true, so Stop still works while waiting.
     """
-    while True:
+    while not (should_stop and should_stop()):
         try:
             load_1min = os.getloadavg()[0]
         except (AttributeError, OSError):

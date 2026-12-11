@@ -10,10 +10,15 @@ from submission.client import (
     ExtensionSubmissionError,
     get_ats_queued_count,
     submit_batch,
-    submit_candidate,
 )
 
 logger = logging.getLogger(__name__)
+
+# A real Shine card's text is hundreds of characters. Anything shorter
+# was never extracted properly and must not be sent to the ATS (the ATS
+# would otherwise receive just the phone number and mark that phone as
+# "already parsed" forever).
+_MIN_TEXT_LEN = 40
 
 
 @shared_task(time_limit=1800, soft_time_limit=1740)
@@ -38,7 +43,8 @@ def auto_submit_queued_candidates():
     keeps running for a session whose crawling has already stopped
     (NIGHT_END_HOUR) but hasn't been completed yet
     (SUBMISSION_END_HOUR). Whether a submitted candidate actually landed
-    is decided later by polling.tasks, 3 minutes after submission.
+    is decided later by polling.tasks (bulk White Force exists check,
+    starting 5 minutes after submission).
     """
     sessions = list(CrawlSession.objects.filter(status=CrawlSession.Status.RUNNING))
     if not sessions:
@@ -91,104 +97,108 @@ def _claim(candidate_id, statuses) -> bool:
     )
 
 
-def _submit_batch(candidate_ids):
+def _submit_batch(candidate_ids, statuses=(CandidateRecord.Status.QUEUED,)) -> bool:
     """
-    Claims each id (QUEUED only) and sends the claimed ones in a single
-    submit_batch() call, then applies each item's own result.
+    Claims each id (only rows in one of `statuses`) and sends the claimed
+    ones in a single submit_batch() call, then applies each item's own
+    result.
+
+    Candidates whose raw_text is empty / too short are marked FAILED and
+    never sent.
 
     If the call fails as a whole (ATS down, bad key, response that can't
-    be matched to the items), the claimed rows are put back to QUEUED
-    rather than FAILED, so the next tick retries them on its own —
-    marking 50 candidates FAILED because of one blip would leave them
-    stranded until someone resent them by hand.
+    be matched to the items), the claimed rows are put back to the status
+    they had and False is returned, so they can be retried — marking 50
+    candidates FAILED because of one blip would leave them stranded.
     """
-    claimed_ids = [cid for cid in candidate_ids if _claim(cid, [CandidateRecord.Status.QUEUED])]
+    previous = {
+        row["id"]: row
+        for row in CandidateRecord.objects.filter(pk__in=candidate_ids).values(
+            "id", "status", "submitted_at", "failure_reason"
+        )
+    }
+    claimed_ids = [
+        cid
+        for cid in candidate_ids
+        if cid in previous
+        and previous[cid]["status"] in statuses
+        and _claim(cid, [previous[cid]["status"]])
+    ]
     if not claimed_ids:
-        return
+        return True
 
     by_id = CandidateRecord.objects.in_bulk(claimed_ids)
-    candidates = [by_id[cid] for cid in claimed_ids if cid in by_id]
+    claimed = [by_id[cid] for cid in claimed_ids if cid in by_id]
+
+    candidates = []
+    for candidate in claimed:
+        if len((candidate.raw_text or "").strip()) < _MIN_TEXT_LEN:
+            candidate.mark_failed(reason="raw_text empty or too short; not sent to ATS")
+            logger.warning("Candidate %s has no usable raw_text, not sending", candidate.pk)
+        else:
+            candidates.append(candidate)
+    if not candidates:
+        return True
 
     try:
         results = submit_batch(candidates)
     except ExtensionSubmissionError as exc:
-        logger.warning("Batch submission failed, returning %s to the queue: %s", len(candidates), exc)
-        CandidateRecord.objects.filter(
-            pk__in=[c.pk for c in candidates], status=CandidateRecord.Status.SUBMITTED
-        ).update(status=CandidateRecord.Status.QUEUED, submitted_at=None)
-        return
+        logger.warning("Batch submission failed, restoring %s candidates: %s", len(candidates), exc)
+        for candidate in candidates:
+            before = previous[candidate.pk]
+            CandidateRecord.objects.filter(
+                pk=candidate.pk, status=CandidateRecord.Status.SUBMITTED
+            ).update(
+                status=before["status"],
+                submitted_at=before["submitted_at"],
+                failure_reason=before["failure_reason"],
+            )
+        return False
 
     for candidate, result in zip(candidates, results):
         # already_exists: the ATS has seen this one before — not a
         # failure; it stays SUBMITTED and polling confirms it is in the DB.
         if not (result.success or result.already_exists):
             candidate.mark_failed(reason=result.message)
+    return True
 
 
-def _submit_one(candidate_id):
+# What the dashboard's manual send may (re)send: FAILED is included so a
+# transient backend hiccup doesn't strand a candidate permanently.
+MANUAL_STATUSES = (CandidateRecord.Status.QUEUED, CandidateRecord.Status.FAILED)
+_MANUAL_MAX_ATTEMPTS = 5
+
+
+@shared_task
+def submit_selected_candidates(candidate_ids, attempt=1):
     """
-    Claims and submits one candidate. QUEUED and FAILED rows are both
-    eligible — FAILED is included so a transient backend hiccup
-    doesn't strand a candidate permanently; the dashboard's "Send
-    selected to API" lets an operator re-select a failed row and try
-    again.
-
-    No pre-submission duplicate check: DUPLICATE_CHECK_API_URL
-    (check_candidate_exists) was CONFIRMED broken — it returned
-    exists=True for an obviously fake, never-real phone number, which
-    meant every real candidate was being silently marked "submitted"
-    without ever actually reaching the extension API. Per explicit
-    instruction, every candidate is now sent straight to
-    submit_candidate() and the extension backend's OWN response is
-    trusted instead — its "already extracted"/"already in queue"
-    wording (matched by submission/client.py's _ALREADY_EXISTS_PATTERN)
-    is what now decides whether a candidate was a genuine duplicate.
-
-    The claim itself is a single atomic UPDATE ... WHERE status IN
-    (...) rather than a read-then-write: two overlapping submit
-    requests for the same candidate (e.g. a double-click, or two
-    browser tabs) can otherwise both read status=queued before either
-    writes, and both go on to POST the same candidate. Only the
-    request whose UPDATE actually matches a row (affected count == 1)
-    proceeds; the other sees 0 rows affected and backs off. This works
-    on SQLite too, unlike select_for_update() (a silent no-op there).
+    Background half of the manual send, for selections bigger than one
+    batch: sends one batch, then re-queues itself for the rest, so it is
+    paced like auto-submit (same batch size, interval and ATS backlog
+    limit) and never holds the submit worker while waiting. A batch that
+    fails as a whole is retried up to _MANUAL_MAX_ATTEMPTS times; after
+    that the remaining rows are left as they were, to be sent again.
     """
-    claimed = _claim(
-        candidate_id, [CandidateRecord.Status.QUEUED, CandidateRecord.Status.FAILED]
-    )
+    size = settings.AUTO_SUBMIT_BATCH_SIZE
+    delay = settings.AUTO_SUBMIT_INTERVAL_SECONDS
 
-    if not claimed:
-        if not CandidateRecord.objects.filter(pk=candidate_id).exists():
-            logger.warning(
-                "CandidateRecord #%s no longer exists, skipping submission",
-                candidate_id,
-            )
-        else:
-            logger.info(
-                "CandidateRecord #%s was already claimed by another submit "
-                "(not queued/failed anymore), skipping",
-                candidate_id,
-            )
+    ats_queued = get_ats_queued_count()
+    if ats_queued is not None and ats_queued > settings.AUTO_SUBMIT_ATS_BACKLOG_MAX:
+        logger.info("Manual send waiting: ATS backlog is %s", ats_queued)
+        submit_selected_candidates.apply_async((candidate_ids, attempt), countdown=delay)
         return
 
-    candidate = CandidateRecord.objects.get(pk=candidate_id)
-
-    try:
-        result = submit_candidate(candidate)
-    except ExtensionSubmissionError as exc:
-        # Transport-level failure (network/timeout/bad response) — not
-        # retried automatically. Marked failed so it's visible in the
-        # admin/dashboard and can be re-selected and sent again by an
-        # operator; nothing retries it on its own anymore.
-        logger.warning("Submission failed for CandidateRecord #%s: %s", candidate_id, exc)
-        candidate.mark_failed(reason=str(exc))
+    if _submit_batch(candidate_ids[:size], MANUAL_STATUSES):
+        remaining, attempt = candidate_ids[size:], 1
+    elif attempt < _MANUAL_MAX_ATTEMPTS:
+        remaining, attempt = candidate_ids, attempt + 1
+    else:
+        logger.error(
+            "Manual send gave up after %s attempts, %s candidates not sent",
+            attempt,
+            len(candidate_ids),
+        )
         return
 
-    if result.success or result.already_exists:
-        # already_exists means the extension backend has already seen
-        # this candidate (e.g. a recruiter submitted it by hand
-        # earlier) — that's not a crawler failure. Already claimed as
-        # submitted above; nothing further to do.
-        return
-
-    candidate.mark_failed(reason=result.message)
+    if remaining:
+        submit_selected_candidates.apply_async((remaining, attempt), countdown=delay)

@@ -681,7 +681,8 @@
     function escapeHtml(str) {
         const div = document.createElement("div");
         div.textContent = str == null ? "" : String(str);
-        return div.innerHTML;
+        // Quotes too: values are also placed inside HTML attributes.
+        return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
     }
 
     async function getJSON(url) {
@@ -796,7 +797,9 @@
         if (!preserveSelection) {
             selectedIds = new Set();
         }
-        el.candidatesTbody.innerHTML = '<tr><td colspan="10" class="loading-state">Loading candidates…</td></tr>';
+        if (!preserveSelection) {
+            el.candidatesTbody.innerHTML = '<tr><td colspan="10" class="loading-state">Loading candidates…</td></tr>';
+        }
 
         const params = new URLSearchParams({ session: sessionId });
         const status = el.filterStatus.value;
@@ -896,7 +899,9 @@
             }
             const submitted = data.results.filter(function (r) { return r.status === "submitted"; }).length;
             const failed = data.results.filter(function (r) { return r.status === "failed"; }).length;
-            el.submitSelectedMsg.textContent = submitted + " submitted, " + failed + " failed.";
+            el.submitSelectedMsg.textContent = data.background
+                ? data.background + " queued — sending in batches in the background. Refresh to see progress."
+                : submitted + " submitted, " + failed + " failed.";
             await loadSessionDetail(currentSessionId);
             await loadCandidates(currentSessionId);
             await loadSubmittedPhones(currentSessionId);

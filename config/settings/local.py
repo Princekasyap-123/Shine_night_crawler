@@ -10,5 +10,8 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",  # noqa: F405
+        # Several workers share this file; wait for a writer to finish
+        # instead of raising "database is locked" after 5 seconds.
+        "OPTIONS": {"timeout": 30},
     }
 }

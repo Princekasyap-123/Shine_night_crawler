@@ -63,8 +63,8 @@ def start_manual_session_once():
 @shared_task
 def stop_nightly_session():
     """
-    Hard stop at SUBMISSION_END_HOUR (10am by default). Ends whatever
-    session is currently running, scheduled or manual.
+    Hard stop at SUBMISSION_END_HOUR (10am by default). Ends the running
+    SCHEDULED session; a MANUAL one is stopped only by the operator.
 
     Crawling itself already stops much earlier, at NIGHT_END_HOUR
     (5am) — dispatch_next_crawl refuses to hand out new search terms
@@ -76,7 +76,10 @@ def stop_nightly_session():
     task is what finally closes the session out and, by extension,
     stops auto-submit from picking it up on the next tick.
     """
-    session = CrawlSession.objects.filter(status=CrawlSession.Status.RUNNING).first()
+    session = CrawlSession.objects.filter(
+        status=CrawlSession.Status.RUNNING,
+        triggered_by=CrawlSession.TriggeredBy.SCHEDULED,
+    ).first()
     if session is None:
         return
 

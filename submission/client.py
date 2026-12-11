@@ -1,4 +1,5 @@
 import logging
+import time
 from dataclasses import dataclass
 
 import requests
@@ -27,45 +28,120 @@ def _ats_headers() -> dict:
     return {"x-api-key": settings.ATS_API_KEY, "Content-Type": "application/json"}
 
 
+# ---------------------------------------------------------------------
+# White Force "does this candidate already exist?" — BULK check
+#
+#   GET {WF_BULK_CHECK_API_URL}?mobiles[]=9109086539&mobiles[]=7762418568...
+#   header: x-api-key
+#   -> {"success": true, "total": N,
+#       "data": [{"mobile": "9109086539", "exists": true}, ...]}
+#
+# One call covers up to WF_BULK_CHECK_CHUNK_SIZE (40) phones. Used for
+#   - crawl-time dedup (crawler.tasks._plan_page): decide which cards are
+#     worth extracting at all, and
+#   - the success check (polling.tasks): a submitted phone that now
+#     exists in the White Force DB means the submission landed.
+# ---------------------------------------------------------------------
+
+
+def _wf_bulk_check_chunk(chunk: list) -> set:
+    """
+    One GET for up to WF_BULK_CHECK_CHUNK_SIZE phones. Returns the subset
+    that exists. Retries 429 / 5xx / network errors; raises
+    ExtensionSubmissionError if it still fails, so callers decide whether
+    to fail open (crawl) or retry later (polling).
+    """
+    last_error = "unknown error"
+    for attempt in range(3):
+        try:
+            response = requests.get(
+                settings.WF_BULK_CHECK_API_URL,
+                # requests encodes a list as mobiles[]=a&mobiles[]=b&...
+                params={"mobiles[]": chunk},
+                headers={"x-api-key": settings.WF_API_KEY},
+                timeout=settings.WF_BULK_CHECK_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            last_error = f"request failed: {exc}"
+        else:
+            if response.status_code in (401, 403):
+                raise ExtensionSubmissionError(
+                    f"White Force API rejected the key (HTTP {response.status_code})"
+                )
+            if response.status_code == 429 or response.status_code >= 500:
+                last_error = f"HTTP {response.status_code}"
+            elif response.status_code != 200:
+                raise ExtensionSubmissionError(
+                    f"Bulk exists check returned HTTP {response.status_code}: "
+                    f"{response.text[:150]}"
+                )
+            else:
+                try:
+                    entries = response.json()["data"]
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise ExtensionSubmissionError(
+                        "Bulk exists check returned an unreadable response: "
+                        f"{response.text[:150]}"
+                    ) from exc
+                return {
+                    str(entry.get("mobile"))
+                    for entry in entries
+                    if isinstance(entry, dict) and entry.get("exists")
+                }
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+
+    raise ExtensionSubmissionError(f"Bulk exists check failed after 3 attempts: {last_error}")
+
+
+def phones_existing_in_db(phones, strict: bool = True) -> set:
+    """
+    Which of `phones` already exist in the White Force candidate DB.
+    Splits them into chunks of WF_BULK_CHECK_CHUNK_SIZE per API call.
+
+    strict=True  (default; polling's success check): a failed chunk
+        raises ExtensionSubmissionError, so the caller retries on the
+        next tick instead of misreading an outage as "not found".
+    strict=False (crawl-time dedup): a failed chunk is logged and its
+        phones are treated as not-existing (fail open) — a dedup check
+        that can't be answered must never block real extraction; the
+        ATS still dedups on its side.
+    """
+    unique = list(dict.fromkeys(str(p) for p in phones if p))
+    size = max(1, settings.WF_BULK_CHECK_CHUNK_SIZE)
+    found: set = set()
+    for i in range(0, len(unique), size):
+        chunk = unique[i : i + size]
+        try:
+            found |= _wf_bulk_check_chunk(chunk)
+        except ExtensionSubmissionError as exc:
+            if strict:
+                raise
+            logger.warning(
+                "Bulk exists check failed for %s phones, treating as not-existing: %s",
+                len(chunk),
+                exc,
+            )
+    return found
+
+
+def candidate_exists_in_db(phone: str) -> bool:
+    return phone in phones_existing_in_db([phone])
+
+
 def check_phone_exists(phone: str) -> bool:
     """
-    Pre-scrape dedup check against the ATS's own /check endpoint —
-    POST {"phone": phone} -> {"exists": true/false}. Called from
-    crawler.tasks._save_candidate_cards for every card that has a
-    phone number, before it's queued for submission at all: a phone
-    the ATS already has gets saved as an ALREADY_EXTRACTED row instead
-    of QUEUED, so it's never sent again.
-
-    This is a different backend and a different (working) endpoint
-    from the old DUPLICATE_CHECK_API_URL that was removed earlier for
-    being confirmed broken (it returned exists=True for an obviously
-    fake number) — that one hit the original extension backend, this
-    one hits the new ATS service.
-
-    Fails open (returns False, i.e. "not a duplicate, go ahead and
-    extract normally") on any network/parse error — a dedup check that
-    can't be answered should never block real extraction.
+    Kept only so old imports keep working; now backed by the White Force
+    bulk API (fails open). New code should call phones_existing_in_db().
     """
     if not phone:
         return False
+    return phone in phones_existing_in_db([phone], strict=False)
 
-    try:
-        response = requests.post(
-            settings.ATS_CHECK_API_URL,
-            json={"phone": phone},
-            headers=_ats_headers(),
-            timeout=settings.ATS_CHECK_TIMEOUT_SECONDS,
-        )
-        data = response.json()
-    except (requests.RequestException, ValueError) as exc:
-        logger.warning(
-            "ATS duplicate-check failed for phone %s: %s — treating as not-duplicate",
-            phone,
-            exc,
-        )
-        return False
 
-    return bool(data.get("exists"))
+# ---------------------------------------------------------------------
+# ATS submission
+# ---------------------------------------------------------------------
 
 
 def _payload_for(candidate) -> dict:
@@ -179,57 +255,16 @@ def submit_batch(candidates) -> list[SubmissionResult]:
     return results
 
 
-def candidate_exists_in_db(phone: str, email: str | None = None) -> bool:
-    """
-    White Force check-candidate-exists: POST {"phone"[, "email"]} ->
-    {"exists": bool, "matched_by": ...}. True means the candidate is
-    already in the DB, i.e. the submission has landed — what polling
-    treats as success. 404 (not found) and 422 (missing params) both
-    come back as valid JSON and mean "not there"; only network errors,
-    5xx and unparseable bodies raise, so the caller can retry later
-    instead of misreading an outage as "not found".
-    """
-    payload = {"phone": phone}
-    if email:
-        payload["email"] = email
-
-    try:
-        response = requests.post(
-            settings.DUPLICATE_CHECK_API_URL,
-            json=payload,
-            headers={"Content-Type": "application/json"},
-            timeout=settings.DUPLICATE_CHECK_TIMEOUT_SECONDS,
-        )
-    except requests.RequestException as exc:
-        raise ExtensionSubmissionError(f"Exists check failed: {exc}") from exc
-
-    if response.status_code == 429 or response.status_code >= 500:
-        raise ExtensionSubmissionError(f"Exists check returned HTTP {response.status_code}")
-
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise ExtensionSubmissionError(
-            f"Exists check returned a non-JSON response (HTTP {response.status_code})"
-        ) from exc
-
-    return isinstance(data, dict) and bool(data.get("exists"))
-
-
 def submit_candidate(candidate) -> SubmissionResult:
     """
     POSTs one CandidateRecord to the ATS backend (ATS_SUBMIT_API_URL —
     ats.astro-buddy.in/submit), authenticated with a plain x-api-key
     header. Payload is just {text, portal, createdBy} — the ATS does
-    its own parsing from plain text server-side, unlike the old
-    extension backend which needed the structured elements/images/
-    files arrays captured at extraction time.
+    its own parsing from plain text server-side.
 
     The ATS requires the candidate's phone number to be the first line
-    of "text" (a resume with no phone on line 1 gets skipped
-    server-side) — candidate.raw_text is the card's visible innerText
-    and isn't guaranteed to start with the phone, so it's prepended
-    explicitly here rather than assumed.
+    of "text" — _payload_for() prepends it when raw_text doesn't start
+    with it.
     """
     try:
         response = requests.post(
@@ -262,7 +297,7 @@ def submit_candidate(candidate) -> SubmissionResult:
 
     # 200 {"status": "already_parsed"} or {"duplicate": true, ...} —
     # the ATS has already seen this exact text/phone before. Not a
-    # failure, same as the old backend's "already extracted" wording.
+    # failure.
     if status == "already_parsed" or data.get("duplicate"):
         return SubmissionResult(success=False, message=status or "duplicate", already_exists=True)
 

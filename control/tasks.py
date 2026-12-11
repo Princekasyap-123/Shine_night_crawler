@@ -239,4 +239,8 @@ def dispatch_next_crawl(session_id: int):
         )
         return
 
-    crawl_search_term.delay(session_id, term)
+    # Expires after one tick: with the crawl worker down, dispatches are
+    # dropped instead of piling up one per tick.
+    crawl_search_term.apply_async(
+        (session_id, term), expires=settings.CONTROL_TICK_INTERVAL_SECONDS
+    )

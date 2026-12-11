@@ -88,7 +88,7 @@ class LastNightCandidatesView(ListAPIView):
 class SubmittedPhonesView(APIView):
     """
     Flat, deduplicated list of phone numbers that were actually POSTed
-    to the extension backend (status != queued — queued means it was
+    to the extension backend (queued and already_extracted rows were
     only extracted from Shine and never sent). Built for cross-checking
     against the company's own candidate DB: "did this number we sent
     actually land there or not."
@@ -101,7 +101,10 @@ class SubmittedPhonesView(APIView):
 
     def get(self, request):
         queryset = CandidateRecord.objects.exclude(
-            status=CandidateRecord.Status.QUEUED
+            status__in=[
+                CandidateRecord.Status.QUEUED,
+                CandidateRecord.Status.ALREADY_EXTRACTED,
+            ]
         ).exclude(phone__isnull=True).exclude(phone="")
 
         session_id = request.query_params.get("session")

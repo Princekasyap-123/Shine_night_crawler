@@ -1,5 +1,5 @@
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone as dt_timezone
 
 import redis
@@ -18,7 +18,7 @@ from crawler.browser import (
 )
 from crawler.extractors import shine as shine_extractor
 from sessions.models import CrawlSession
-from submission.client import check_phone_exists
+from submission.client import phones_existing_in_db
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__)
 SHINE_SESSION_VALID_KEY = "crawler:shine_session:valid"
 SHINE_SESSION_CHECKED_AT_KEY = "crawler:shine_session:checked_at"
 _SHINE_SESSION_CACHE_TTL_SECONDS = 30 * 60
+
+# Same threshold the submit layer uses: a real card's text is hundreds of
+# characters, anything shorter was never extracted properly.
+_MIN_TEXT_LEN = 40
 
 
 def _redis_client():
@@ -46,6 +50,9 @@ _DONE_TERMS_TTL_SECONDS = 24 * 60 * 60
 # (the term stays eligible for another run); at or after it, as the end
 # of the results Shine is willing to show for one search.
 _MIN_PAGES_TO_TRUST_END = 30
+# A search that shows no cards at all is usually a slow page, not a term
+# with no results, so it is retried this many times before being skipped.
+_MAX_EMPTY_ATTEMPTS = 3
 
 
 def _done_terms_key(session_id: int) -> str:
@@ -57,6 +64,14 @@ def _mark_term_done(session_id: int, term: str) -> None:
     key = _done_terms_key(session_id)
     client.sadd(key, term)
     client.expire(key, _DONE_TERMS_TTL_SECONDS)
+
+
+def _count_empty_attempt(session_id: int, term: str) -> int:
+    client = _redis_client()
+    key = f"crawler:session:{session_id}:empty_attempts"
+    attempts = client.hincrby(key, term, 1)
+    client.expire(key, _DONE_TERMS_TTL_SECONDS)
+    return attempts
 
 
 def done_terms_for_session(session_id: int) -> set:
@@ -119,31 +134,101 @@ def _profile_url_for_card(card_id: str) -> str:
     return f"{settings.SHINE_BASE_URL}/recruiter/search/advanced/#{card_id}"
 
 
-def _phones_already_extracted(phones):
-    unique = {phone for phone in phones if phone}
-    if not unique:
-        return {}
-    with ThreadPoolExecutor(max_workers=settings.ATS_CHECK_CONCURRENCY) as pool:
-        return dict(zip(unique, pool.map(check_phone_exists, unique)))
+@dataclass
+class PagePlan:
+    """What to do with each card on one results page."""
+
+    to_extract: dict = field(default_factory=dict)  # card_id -> phone (new candidates)
+    already: dict = field(default_factory=dict)  # card_id -> phone (known / in WF DB)
+    no_phone: list = field(default_factory=list)  # card_ids without a usable phone
 
 
-def _save_candidate_cards(session, search_term, page_number, results_page_url, cards):
-    saved = 0
-    # Dedup checks run concurrently for the whole page up front — the
-    # ATS /check call is slow (several seconds each), so doing them one
-    # card at a time would dominate page time. Still before any card is
-    # queued for submission; DB writes below stay on this thread.
-    already_extracted = _phones_already_extracted(card[1] for card in cards)
-    for card_id, phone, card_text, elements, images, files in cards:
-        status = CandidateRecord.Status.QUEUED
-        if already_extracted.get(phone):
-            status = CandidateRecord.Status.ALREADY_EXTRACTED
+def _plan_page(session, peek) -> PagePlan:
+    """
+    Decides, from (card_id, phone) pairs alone, which cards are worth
+    extracting. Order of checks, cheapest first:
+      1. cards this session already has a row for are ignored entirely;
+      2. cards with no usable phone are recorded as FAILED (the ATS
+         would reject them anyway);
+      3. a phone that already has a non-FAILED row locally (any session)
+         is a duplicate — this covers the gap between "submitted" and
+         "landed in the White Force DB";
+      4. the remaining phones go to White Force's bulk exists API, 40
+         per call; exists=true means already in their DB.
+    Only the cards that survive all of this get their details extracted.
+    """
+    plan = PagePlan()
+    urls = {card_id: _profile_url_for_card(card_id) for card_id, _ in peek}
+    seen_urls = set(
+        session.candidates.filter(shine_profile_url__in=list(urls.values())).values_list(
+            "shine_profile_url", flat=True
+        )
+    )
+    fresh = [(cid, ph) for cid, ph in peek if urls[cid] not in seen_urls]
 
+    plan.no_phone = [cid for cid, ph in fresh if not ph]
+    with_phone = [(cid, ph) for cid, ph in fresh if ph]
+
+    local_known = set(
+        CandidateRecord.objects.filter(phone__in=[ph for _, ph in with_phone])
+        .exclude(status=CandidateRecord.Status.FAILED)
+        .values_list("phone", flat=True)
+    )
+    # Fails open: if the White Force API is down, these phones are treated
+    # as new and the ATS still does its own dedup on submission.
+    in_wf = phones_existing_in_db(
+        {ph for _, ph in with_phone if ph not in local_known}, strict=False
+    )
+
+    seen_on_page = set()
+    for cid, ph in with_phone:
+        if ph in local_known or ph in in_wf or ph in seen_on_page:
+            plan.already[cid] = ph
+        else:
+            plan.to_extract[cid] = ph
+        seen_on_page.add(ph)
+    return plan
+
+
+def _extract_with_retry(page, card_phones: dict, capture_structured: bool, attempts: int = 3):
+    """
+    Extracts only the wanted cards and re-tries the ones that did not
+    render in time, so one slow card doesn't cost the whole page.
+    """
+    got: dict = {}
+    remaining = set(card_phones)
+    for _ in range(attempts):
+        if not remaining:
+            break
+        for card in shine_extractor.extract_candidate_cards_html(
+            page, capture_structured=capture_structured, only_card_ids=remaining
+        ):
+            got[card[0]] = card
+        remaining -= got.keys()
+    if remaining:
+        logger.warning(
+            "%d card(s) never rendered on this page: %s", len(remaining), sorted(remaining)
+        )
+    return list(got.values())
+
+
+def _save_page(session, search_term, page_number, results_page_url, plan, cards) -> int:
+    """
+    Writes one row per card of the page:
+      - extracted new candidates  -> QUEUED (with their details)
+      - known candidates          -> ALREADY_EXTRACTED (no details; raw_text
+                                     is empty by design)
+      - cards without usable phone -> FAILED with a reason
+    Returns how many new QUEUED candidates were saved.
+    """
+    Status = CandidateRecord.Status
+
+    def _create(card_id, phone, text, elements, images, files, status, reason=None):
         _, created = CandidateRecord.objects.get_or_create(
             session=session,
             shine_profile_url=_profile_url_for_card(card_id),
             defaults={
-                "raw_text": card_text,
+                "raw_text": text,
                 "elements_json": elements,
                 "images_json": images,
                 "files_json": files,
@@ -152,21 +237,71 @@ def _save_candidate_cards(session, search_term, page_number, results_page_url, c
                 "page_number": page_number,
                 "results_page_url": results_page_url,
                 "status": status,
+                "failure_reason": reason,
             },
         )
-        if created:
-            saved += 1
+        return created
+
+    saved = 0
+    for card_id, phone, text, elements, images, files in cards:
+        if len(text.strip()) < _MIN_TEXT_LEN:
+            continue
+        if phone != plan.to_extract.get(card_id):
+            logger.warning("Phone changed between peek and extract for %s, skipping", card_id)
+            continue
+        saved += _create(card_id, phone, text, elements, images, files, Status.QUEUED)
+
+    for card_id, phone in plan.already.items():
+        _create(card_id, phone, "", [], [], [], Status.ALREADY_EXTRACTED)
+    for card_id in plan.no_phone:
+        _create(
+            card_id,
+            None,
+            "",
+            [],
+            [],
+            [],
+            Status.FAILED,
+            reason="no usable phone number on card (missing or masked)",
+        )
     return saved
+
+
+def _should_stop_crawling(session) -> bool:
+    """
+    True once the session is no longer running, or — for a SCHEDULED
+    session — the night crawl window has closed.
+    """
+    # Imported here: control.tasks imports this module.
+    from control.tasks import is_within_night_window
+
+    session.refresh_from_db(fields=["status"])
+    if session.status != CrawlSession.Status.RUNNING:
+        return True
+    return (
+        session.triggered_by != CrawlSession.TriggeredBy.MANUAL
+        and not is_within_night_window()
+    )
 
 
 @shared_task(bind=True, time_limit=4 * 3600, soft_time_limit=4 * 3600 - 60)
 def crawl_search_term(self, session_id: int, search_term: str):
     """
     Runs one search term to completion: opens a single browser session,
-    paginates through every results page for that term, and queues one
-    CandidateRecord per card. One task = one term, so control/'s
-    round-robin rotation and the backlog pause/resume check both
-    operate between task runs rather than mid-crawl.
+    paginates through every results page for that term, and for each
+    page:
+
+      1. peeks every card's (id, phone) — no text yet;
+      2. drops cards already known (this session, any earlier row with
+         that phone, or already in the White Force DB via the bulk
+         exists API, 40 phones per call);
+      3. extracts the details of the remaining NEW candidates only and
+         saves them as QUEUED (submission/ sends them to the ATS on its
+         own schedule; polling/ confirms they landed).
+
+    One task = one term, so control/'s round-robin rotation and the
+    backlog pause/resume check both operate between task runs rather
+    than mid-crawl.
     """
     session = CrawlSession.objects.get(pk=session_id)
 
@@ -193,11 +328,9 @@ def crawl_search_term(self, session_id: int, search_term: str):
                     page, search_term, timeout_ms=settings.CRAWLER_PAGE_LOAD_TIMEOUT_MS
                 )
             except Exception:
-                # Submission mechanism is a best-effort guess (see
-                # submit_keyword_search's docstring) — a failure here
-                # means this term just doesn't get crawled this cycle,
-                # not that the whole session is broken. Logged loudly
-                # so it's visible rather than silently skipped.
+                # A failure here means this term just doesn't get crawled
+                # this cycle, not that the whole session is broken.
+                # Logged loudly so it's visible rather than silently skipped.
                 logger.error(
                     "Failed to submit search for %r, skipping this cycle",
                     search_term,
@@ -207,6 +340,7 @@ def crawl_search_term(self, session_id: int, search_term: str):
 
             page_number = 1
             total_saved = 0
+            total_cards = 0
             retries = 0
             # True only when this term genuinely ran out of pages (not when it
             # was stopped, errored out or hit a transient failure).
@@ -215,24 +349,23 @@ def crawl_search_term(self, session_id: int, search_term: str):
             while True:
                 # Re-checked every page, not just once at task start —
                 # otherwise a "Stop Crawling" click mid-pagination has
-                # no effect until this term finishes ALL its pages
-                # (which could be hundreds), since this task loops
-                # entirely on its own without control/'s dispatch loop
-                # ever getting a chance to intervene.
-                session.refresh_from_db(fields=["status"])
-                if session.status != CrawlSession.Status.RUNNING:
+                # no effect until this term finishes ALL its pages.
+                wait_for_acceptable_load(should_stop=lambda: _should_stop_crawling(session))
+                if _should_stop_crawling(session):
                     logger.info(
-                        "Session #%s stopped mid-crawl; halting %r after page %s",
+                        "Session #%s stopped or night window over; halting %r after page %s",
                         session_id,
                         search_term,
                         page_number - 1,
                     )
                     break
 
-                wait_for_acceptable_load()
-
                 try:
-                    cards = shine_extractor.extract_candidate_cards_html(page)
+                    peek = shine_extractor.peek_candidate_cards(page)
+                    plan = _plan_page(session, peek)
+                    cards = _extract_with_retry(
+                        page, plan.to_extract, settings.CRAWLER_CAPTURE_ELEMENTS
+                    )
                 except Exception:
                     retries += 1
                     logger.warning(
@@ -255,12 +388,25 @@ def crawl_search_term(self, session_id: int, search_term: str):
                     continue
 
                 retries = 0
-                total_saved += _save_candidate_cards(
-                    session, search_term, page_number, page.url, cards
+                total_cards += len(peek)
+                page_saved = _save_page(
+                    session, search_term, page_number, page.url, plan, cards
+                )
+                total_saved += page_saved
+                logger.info(
+                    "Page %s of %r: %d cards, %d new queued, %d already known, %d no phone",
+                    page_number,
+                    search_term,
+                    len(peek),
+                    page_saved,
+                    len(plan.already),
+                    len(plan.no_phone),
                 )
 
                 if not shine_extractor.has_next_page(page):
-                    finished = True
+                    finished = total_cards > 0 or (
+                        _count_empty_attempt(session_id, search_term) >= _MAX_EMPTY_ATTEMPTS
+                    )
                     break
 
                 throttle_between_pages()
@@ -300,16 +446,12 @@ def crawl_search_term(self, session_id: int, search_term: str):
 
     except SessionExpiredError:
         # Deliberately not retried: retrying against an expired login
-        # wall would just burn CPU all night for nothing. Previously
-        # this only logged and re-raised, with nothing actually
-        # stopping the session — dispatch_next_crawl fired again on
-        # the very next control tick (~60s later), launched a fresh
-        # headless Chromium, hit the same expired login, and repeated
-        # this every tick all night. Explicitly stopping the session
-        # here is what actually prevents that: with no RUNNING session
-        # left, dispatch_next_crawl and tick_control_loop both become
-        # no-ops until an operator re-logs in (manage.py shine_login)
-        # and starts a fresh session.
+        # wall would just burn CPU all night for nothing. Explicitly
+        # stopping the session here is what prevents the control loop
+        # from relaunching a browser against a dead login every tick:
+        # with no RUNNING session left, dispatch_next_crawl and
+        # tick_control_loop both become no-ops until an operator re-logs
+        # in (manage.py shine_login) and starts a fresh session.
         logger.error(
             "Shine session expired during %r — stopping session #%s so it "
             "doesn't keep relaunching a browser against a dead login every "

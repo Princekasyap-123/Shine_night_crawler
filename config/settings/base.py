@@ -138,6 +138,10 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
     "socket_keepalive": True,
     "socket_keepalive_options": _socket_keepalive_options,
     "retry_on_timeout": True,
+    # With acks_late, Redis redelivers a task not acknowledged within
+    # this long (default 1 hour). Must exceed the longest task
+    # (crawl_search_term, 4 hours) or a long crawl runs twice.
+    "visibility_timeout": 5 * 60 * 60,
 }
 
 # If the broker connection drops mid-task, don't cancel whatever's
@@ -256,6 +260,12 @@ CRAWLER_PAGE_LOAD_TIMEOUT_MS = int(
 CRAWLER_DELAY_MIN_SECONDS = float(os.environ.get("CRAWLER_DELAY_MIN_SECONDS", "2"))
 CRAWLER_DELAY_MAX_SECONDS = float(os.environ.get("CRAWLER_DELAY_MAX_SECONDS", "5"))
 CRAWLER_MAX_RETRIES_PER_PAGE = int(os.environ.get("CRAWLER_MAX_RETRIES_PER_PAGE", "2"))
+# Capture each card's structured DOM data (elements/images/files). The
+# ATS only takes plain text, so nothing reads it — off by default
+# because building it is slow and bloats the database.
+CRAWLER_CAPTURE_ELEMENTS = (
+    os.environ.get("CRAWLER_CAPTURE_ELEMENTS", "false").lower() == "true"
+)
 
 # Self-throttle: if 1-minute load average exceeds this, the crawl task
 # sleeps and rechecks before fetching the next page, on top of the
@@ -270,14 +280,11 @@ CRAWLER_MAX_LOAD_AVERAGE = float(os.environ.get("CRAWLER_MAX_LOAD_AVERAGE", "2.0
 # crawl queue with redundant dispatches.
 CONTROL_TICK_INTERVAL_SECONDS = int(os.environ.get("CONTROL_TICK_INTERVAL_SECONDS", "60"))
 
-# How often polling checks the extension backend for a resolution on
-# submitted candidates, and how many it checks per tick. Not scoped to
-# any one CrawlSession, but IS scoped to the submission window (see
-# control.tasks.is_within_submission_window) — Ollama structuring can
-# take a while so a candidate may resolve well after its own session
-# has ended, but polling itself still only runs 23:00-10:00.
+# How often polling checks whether submitted candidates have landed, and
+# how many it checks per tick. Not scoped to any one CrawlSession or to
+# the night window — manual sends are confirmed too.
 POLLING_TICK_INTERVAL_SECONDS = int(os.environ.get("POLLING_TICK_INTERVAL_SECONDS", "60"))
-POLLING_BATCH_SIZE = int(os.environ.get("POLLING_BATCH_SIZE", "100"))
+POLLING_BATCH_SIZE = int(os.environ.get("POLLING_BATCH_SIZE", "50"))
 # A submitted candidate is only checked for success once it has been
 # SUBMITTED for at least this long (3 min) — the ATS parses in the
 # background, so checking sooner would just say "not there yet".
@@ -286,15 +293,13 @@ SUCCESS_CHECK_DELAY_SECONDS = int(os.environ.get("SUCCESS_CHECK_DELAY_SECONDS", 
 # marked FAILED so it shows up for manual resend instead of being
 # polled forever.
 SUCCESS_CHECK_GIVE_UP_MINUTES = int(os.environ.get("SUCCESS_CHECK_GIVE_UP_MINUTES", "120"))
-# Parallel exists-checks per polling tick.
-SUCCESS_CHECK_CONCURRENCY = int(os.environ.get("SUCCESS_CHECK_CONCURRENCY", "4"))
 # White Force "is this candidate already in the DB?" endpoint:
-# POST {"phone": ...} -> {"exists": bool, "matched_by": ...}. Used by
+# POST {"mobile": [phones]} -> {"data": [{"mobile", "exists"}, ...]}. Used by
 # polling to decide success.
 DUPLICATE_CHECK_API_URL = os.environ.get(
     "DUPLICATE_CHECK_API_URL", "https://white-force.com/plus/api/check-candidate-exists"
 )
-DUPLICATE_CHECK_TIMEOUT_SECONDS = int(os.environ.get("DUPLICATE_CHECK_TIMEOUT_SECONDS", "15"))
+DUPLICATE_CHECK_TIMEOUT_SECONDS = int(os.environ.get("DUPLICATE_CHECK_TIMEOUT_SECONDS", "60"))
 
 # When true, crawling pauses for pause_duration_minutes whenever the
 # local QUEUED count reaches the session's backlog_pause_threshold.
@@ -393,7 +398,7 @@ CELERY_BEAT_SCHEDULE = {
     # Candidates can still also be sent manually anytime via the
     # dashboard's "Send selected to API" button
     # (submission.views.SubmitCandidatesView); both paths share the
-    # same underlying _submit_one().
+    # same underlying submission.tasks._submit_batch().
     "auto-submit-queued-candidates": {
         "task": "submission.tasks.auto_submit_queued_candidates",
         "schedule": AUTO_SUBMIT_INTERVAL_SECONDS,
@@ -482,3 +487,10 @@ ATS_PORTAL_NAME = os.environ.get("ATS_PORTAL_NAME", "Shine_night_crawler")
 EXTENSION_STATUS_API_URL = os.environ.get(
     "EXTENSION_STATUS_API_URL", "https://astro-buddy.in/AI/candidate-extension/status"
 )
+WF_API_KEY = os.environ["WF_API_KEY"]
+WF_BULK_CHECK_API_URL = os.environ.get(
+    "WF_BULK_CHECK_API_URL",
+    "https://white-force.com/plus/api/get-candidate-by-mobile",
+)
+WF_BULK_CHECK_CHUNK_SIZE = int(os.environ.get("WF_BULK_CHECK_CHUNK_SIZE", "40"))
+WF_BULK_CHECK_TIMEOUT_SECONDS = int(os.environ.get("WF_BULK_CHECK_TIMEOUT_SECONDS", "30"))

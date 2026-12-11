@@ -27,19 +27,16 @@ _PAGINATION_ARROW_SELECTOR = "a[role='button']"
 _DISABLED_ARROW_CLASS = "cls_noclick"
 
 # Each candidate card on the advanced-search results list has an id of
-# the form "cnd_div_<hash>" (confirmed against the real recruiter.shine.com
-# results DOM via the WhiteForce extension's own getShineCandidateCards()).
-# The attribute-prefix selector alone would also match nested elements
-# that happen to share the "cnd_div_" prefix, so results are filtered
-# through the same id-shape check the extension itself uses.
+# the form "cnd_div_<hash>". The attribute-prefix selector alone would
+# also match nested elements that happen to share the "cnd_div_" prefix,
+# so results are filtered through the same id-shape check the extension
+# itself uses.
 CANDIDATE_CARD_SELECTOR = "[id^='cnd_div_']"
 _CANDIDATE_CARD_ID_PATTERN = re.compile(r"^cnd_div_[a-zA-Z0-9]+$")
 
-# Confirmed on the same card: the phone number is already unmasked in the
-# DOM as a data attribute — no reveal click needed, unlike most other
-# portals (per the "never click reveal buttons" rule for this project).
-# Used to populate CandidateRecord.phone at extraction time, and sent
-# as the "phone" field on submission.
+# The phone number is already unmasked in the DOM as a data attribute —
+# no reveal click needed (per the "never click reveal buttons" rule for
+# this project).
 _CARD_PHONE_SELECTOR = "a.srp_action_btn--viewphone[data-full-mobile], a.srp_action_btn--viewphone[data-masked]"
 
 # Same masking heuristic content.js's looksMasked() uses: 4+ consecutive
@@ -48,6 +45,9 @@ _CARD_PHONE_SELECTOR = "a.srp_action_btn--viewphone[data-full-mobile], a.srp_act
 _MASK_RUN_PATTERN = re.compile(r"[x*•●]{4,}", re.IGNORECASE)
 _HAS_DIGIT_PATTERN = re.compile(r"\d")
 _HAS_MASK_CHAR_PATTERN = re.compile(r"[x*•●]", re.IGNORECASE)
+
+# Indian mobile numbers: exactly 10 digits, starting with 6-9.
+_VALID_MOBILE_PATTERN = re.compile(r"^[6-9]\d{9}$")
 
 
 def _looks_masked(value: str) -> bool:
@@ -60,50 +60,73 @@ def _looks_masked(value: str) -> bool:
 
 # Same fixed junk-number list content.js's isPhoneIgnored() rejects —
 # "8010062222" is Shine's own support/helpdesk number (not a candidate's),
-# and "2147483647" is an int32-overflow placeholder value. Neither is a
-# real candidate phone number even though both pass the masking check.
+# and "2147483647" is an int32-overflow placeholder value.
 _NUMBERS_TO_IGNORE = ("8010062222", "2147483647")
 
 
 def _is_phone_ignored(cleaned: str) -> bool:
-    # Mirrors isPhoneIgnored()'s substring containment check exactly
-    # (cleanPhoneToTest.includes(cleanIgnoreNumber)), not an equality
-    # check.
     return any(ignored in cleaned for ignored in _NUMBERS_TO_IGNORE)
+
+
+def _clean_phone(raw: str | None) -> str | None:
+    """
+    Normalises a raw data-full-mobile / data-masked value
+    (e.g. "+91-9452946967") to a plain 10-digit mobile number, or None if
+    it is masked, malformed, or a known junk number.
+
+    Country prefixes are stripped explicitly ("91" on 12 digits, "0" on
+    11 digits) rather than by blindly taking the last 10 digits, so a
+    garbage value can never be silently turned into a different,
+    valid-looking number.
+    """
+    if not raw or _looks_masked(raw):
+        return None
+
+    digits = re.sub(r"[^0-9]", "", raw)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+
+    if not _VALID_MOBILE_PATTERN.match(digits):
+        return None
+    if _is_phone_ignored(digits):
+        return None
+    return digits
+
 
 # --- Search submission ------------------------------------------------
 # CONFIRMED (live test): Shine's advanced search does NOT work via a
-# constructible URL. Submitting a search — even a brand-new one, not
-# just a saved/recent one — redirects to a server-generated
-# "?suid=<hash>" results URL (e.g.
-# recruiter.shine.com/recruiter/search/advanced/?suid=3aa868...). There
-# is no way to build that URL in advance; the form has to actually be
-# submitted each time and the resulting suid followed.
+# constructible URL. Submitting a search redirects to a server-generated
+# "?suid=<hash>" results URL, so the form has to actually be submitted
+# each time and the resulting suid followed.
 #
-# Confirmed selectors, from the real advanced-search form HTML
-# (id="id_form_advanced", method="post", action="/recruiter/search/advanced/"):
+# Confirmed selectors (form id="id_form_advanced"):
 #   - "Any of these keywords" input: #id_any_keyword. Typing text and
-#     pressing Enter converts it into a tag chip (visible in the DOM as
-#     .cls_tagger .tag[data-tag-value=...]) and populates a hidden
-#     name="any" field with the committed value — but does NOT submit
-#     the form by itself.
+#     pressing Enter converts it into a tag chip but does NOT submit.
 #   - Real submit button: #id_advanced_search ("Search Candidates").
-#     Submitting requires clicking this after the keyword is committed
-#     as a tag; Enter alone only creates the tag.
 _ANY_KEYWORD_INPUT_SELECTOR = "#id_any_keyword"
 _SEARCH_SUBMIT_BUTTON_SELECTOR = "#id_advanced_search"
 
-# CONFIRMED (live test): Shine now renders a `<div id="tooltipOverlay"
-# class="tooltip-overlay">` covering part of the page — a first-visit
-# hint/promo overlay, not a real modal requiring dismissal through any
-# particular UI flow. With it present, Playwright's actionability check
-# refuses to click #id_advanced_search at all ("intercepts pointer
-# events"), retries for the full timeout, and gives up — the search is
-# never actually submitted, so the whole crawl cycle silently comes
-# back with zero candidates. Removed via a direct DOM removal (not a
-# click) before submitting, since it's just an informational overlay
-# with no state that depends on being "properly" dismissed.
+# CONFIRMED (live test): Shine renders a `<div id="tooltipOverlay">`
+# first-visit overlay that intercepts pointer events, so Playwright
+# refuses to click the submit button. Removed via direct DOM removal
+# before clicking.
 _TOOLTIP_OVERLAY_SELECTOR = "#tooltipOverlay"
+
+# --- Card snapshot tuning ---------------------------------------------
+# A real card's innerText (name, experience, salary, location, company,
+# education, skills) is hundreds of characters. Anything shorter than
+# this means the card has not finished rendering yet.
+_MIN_CARD_TEXT_LEN = 40
+_SNAPSHOT_RETRIES = 8
+_SNAPSHOT_RETRY_DELAY_MS = 400
+
+# Cards carry data-pg="<page number>". Not yet verified live that this
+# is updated on pages > 1, so by default a mismatch is only logged. After
+# confirming in the logs ("pg=" vs the real page number) set this to True
+# to make a mismatch trigger a retry as well.
+_REQUIRE_CARD_PAGE_MATCH = False
 
 
 def _is_suid_url(url: str) -> bool:
@@ -175,13 +198,8 @@ def _dismiss_tooltip_overlay(page) -> None:
     """
     Removes Shine's `#tooltipOverlay` (a first-visit hint/promo overlay
     that intercepts pointer events) if present, so a subsequent click
-    on whatever it's covering actually lands. Called right before
-    every click this extractor performs — the overlay has been
-    observed appearing before the search-submit click, and there's no
-    confirmed guarantee it can't also reappear before a pagination
-    click, so this is cheap enough to call every time rather than
-    assumed to only matter once per page load. A no-op if the overlay
-    isn't present.
+    on whatever it's covering actually lands. Called right before every
+    click this extractor performs. A no-op if the overlay isn't present.
     """
     page.evaluate(
         "(selector) => { const el = document.querySelector(selector); "
@@ -190,22 +208,64 @@ def _dismiss_tooltip_overlay(page) -> None:
     )
 
 
+def _current_card_ids(page) -> frozenset:
+    """IDs of the candidate cards currently in the DOM (tolerates nodes
+    detaching mid-read while Shine re-renders the list)."""
+    ids = set()
+    for card in _candidate_card_elements(page):
+        try:
+            card_id = card.get_attribute("id")
+        except Exception:
+            continue
+        if card_id:
+            ids.add(card_id)
+    return frozenset(ids)
+
+
+def _wait_for_fresh_cards(page, previous_ids: frozenset, timeout_ms: int) -> bool:
+    """
+    After a pagination click the "Page: X of Y" text can advance BEFORE
+    Shine has finished re-rendering the candidate list (the list is
+    filled by a separate client-side call). Extracting at that moment
+    returns the previous page's cards, or cards that are half-replaced.
+
+    Waits until the card set is non-empty, differs from the previous
+    page's set, and stays identical across consecutive polls (i.e. the
+    render has settled). Returns False on timeout; the caller decides
+    what to do.
+    """
+    deadline = time.monotonic() + (timeout_ms / 1000)
+    last_ids: frozenset | None = None
+    stable_polls = 0
+    while time.monotonic() < deadline:
+        ids = _current_card_ids(page)
+        if ids and ids != previous_ids:
+            stable_polls = stable_polls + 1 if ids == last_ids else 0
+            last_ids = ids
+            if stable_polls >= 2:
+                return True
+        else:
+            stable_polls = 0
+            last_ids = None
+        page.wait_for_timeout(300)
+    return False
+
+
 def go_to_next_page(page, timeout_ms: int = 30000) -> None:
     """
     Clicks the '>' pagination arrow and waits for the next page to
     actually load. Caller is responsible for checking has_next_page()
-    first — clicking a disabled arrow is a no-op on Shine's side but
-    would leave the caller waiting on a navigation that never happens.
+    first.
 
-    CONFIRMED (live test): page.wait_for_load_state("networkidle") -
-    used here previously - times out even though the page genuinely
-    advances, same class of issue as submit_keyword_search's
-    wait_for_url() problem (most likely the aborted image/font/media
-    requests in browser.py never resolving Playwright's "idle"
-    heuristic). This instead polls the pagination bar's own "Page: X
-    of Y" text until the page number actually advances, which is both
-    more robust and a more direct confirmation of the thing that
-    actually matters.
+    CONFIRMED (live test): page.wait_for_load_state("networkidle") times
+    out even though the page genuinely advances (most likely the aborted
+    image/font/media requests in browser.py never resolve Playwright's
+    "idle" heuristic). This instead polls the pagination bar's own
+    "Page: X of Y" text until the page number actually advances.
+
+    The page number advancing is NOT proof the cards have been replaced,
+    so a second phase waits for the candidate list itself to change and
+    settle (see _wait_for_fresh_cards).
     """
     bar = page.query_selector(_PAGINATION_BAR_SELECTOR)
     if bar is None:
@@ -215,22 +275,36 @@ def go_to_next_page(page, timeout_ms: int = 30000) -> None:
         raise ValueError("No pagination arrows found; cannot go to next page.")
 
     current_page = extract_page_info(page).current_page
+    previous_ids = _current_card_ids(page)
     _dismiss_tooltip_overlay(page)
     arrows[-1].click()
 
     deadline = time.monotonic() + (timeout_ms / 1000)
+    advanced = False
     while time.monotonic() < deadline:
         try:
             if extract_page_info(page).current_page != current_page:
-                return
+                advanced = True
+                break
         except ValueError:
             pass  # pagination bar momentarily detached mid-navigation
         page.wait_for_timeout(250)
 
-    raise TimeoutError(
-        f"Pagination click never advanced past page {current_page} "
-        f"within {timeout_ms}ms."
-    )
+    if not advanced:
+        raise TimeoutError(
+            f"Pagination click never advanced past page {current_page} "
+            f"within {timeout_ms}ms."
+        )
+
+    if not _wait_for_fresh_cards(page, previous_ids, timeout_ms):
+        logger.warning(
+            "Page number advanced past %s but the candidate list did not "
+            "visibly change/settle within %sms — extracting anyway; "
+            "per-card checks still apply and duplicates are handled by "
+            "the caller's dedup.",
+            current_page,
+            timeout_ms,
+        )
 
 
 def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> None:
@@ -238,15 +312,12 @@ def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> No
     Fills in and submits the "Any of these keywords" search, waiting
     for Shine to redirect to the resulting "?suid=<hash>" results
     page. Assumes `page` is already on the advanced-search form
-    (crawler/tasks.py owns navigation + login-expiry checking, same
-    pattern as go_to_next_page() assuming an already-loaded results
-    page).
+    (crawler/tasks.py owns navigation + login-expiry checking).
 
     Confirmed two-step submission: pressing Enter in the keyword field
-    only commits it as a tag chip (the form's own jQuery tagger
-    widget), it does not submit the form; the actual submit is a click
-    on the real #id_advanced_search button. Raises a clear
-    playwright.TimeoutError if the "?suid=" redirect never happens
+    only commits it as a tag chip, it does not submit the form; the
+    actual submit is a click on the real #id_advanced_search button.
+    Raises a clear TimeoutError if the "?suid=" redirect never happens
     within timeout_ms, rather than silently treating whatever page is
     currently loaded as search results.
     """
@@ -270,16 +341,10 @@ def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> No
     _dismiss_tooltip_overlay(page)
     submit_button.click()
 
-    # CONFIRMED (live test): page.wait_for_url() raises TimeoutError
-    # here even though the navigation genuinely completes (page.url is
-    # already correct the moment the exception fires) — regardless of
-    # whether it's passed a compiled re.Pattern or a plain callable.
-    # wait_for_url() internally waits for the page's "load" event, and
-    # with images/media/fonts blocked via route.abort() in browser.py,
-    # something on this page apparently never signals load completion
-    # the normal way. Polling page.url directly sidesteps Playwright's
-    # navigation/load-state machinery entirely and isn't affected by
-    # this.
+    # CONFIRMED (live test): page.wait_for_url() raises TimeoutError even
+    # though the navigation genuinely completes (same aborted-resources
+    # issue as above). Polling page.url directly sidesteps Playwright's
+    # navigation/load-state machinery.
     deadline = time.monotonic() + (timeout_ms / 1000)
     while time.monotonic() < deadline:
         if _is_suid_url(page.url):
@@ -293,20 +358,10 @@ def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> No
 
     # CONFIRMED (live test): the URL reaching "?suid=" only means the
     # server-side redirect happened — Shine still renders the actual
-    # candidate list via a separate client-side call afterward (seen
-    # live: page body still literally read "Loading..." after the
-    # suid redirect had already completed). Treating "suid= is in the
-    # URL" as "ready to extract" was the real cause of searches
-    # intermittently coming back with zero candidates: the extractor
-    # ran before the results had actually rendered, for whichever
-    # searches happened to be slower than others that particular time.
-    # This waits for either the pagination bar or a candidate card to
-    # actually appear before returning. A genuinely empty result set
-    # (a real "no candidates match" case) will still just hit this
-    # timeout and return anyway rather than raising — that's a
-    # legitimate outcome, not a bug — but it's logged so an operator
-    # can tell "genuinely zero results" apart from "timed out" if it
-    # ever needs checking.
+    # candidate list via a separate client-side call afterward. Wait for
+    # either the pagination bar or a candidate card to actually appear.
+    # A genuinely empty result set will just hit this timeout and return
+    # anyway (a legitimate outcome), but it's logged.
     while time.monotonic() < deadline:
         if page.query_selector(_PAGINATION_BAR_SELECTOR) is not None or (
             page.query_selector(CANDIDATE_CARD_SELECTOR) is not None
@@ -326,70 +381,205 @@ def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> No
 
 def _candidate_card_elements(page):
     cards = page.query_selector_all(CANDIDATE_CARD_SELECTOR)
-    return [
-        card
-        for card in cards
-        if _CANDIDATE_CARD_ID_PATTERN.match(card.get_attribute("id") or "")
-    ]
+    result = []
+    for card in cards:
+        try:
+            if _CANDIDATE_CARD_ID_PATTERN.match(card.get_attribute("id") or ""):
+                result.append(card)
+        except Exception:
+            continue  # node detached while Shine was re-rendering
+    return result
 
 
 def extract_candidate_card_id(card_element) -> str:
-    """
-    The "cnd_div_<hash>" id itself, e.g. "cnd_div_50de9bda998b025b737b0980"
-    — a stable per-candidate identity straight from the DOM, independent
-    of whatever profile URL ends up in the card's markup.
-    """
+    """The "cnd_div_<hash>" id itself — a stable per-candidate identity."""
     return card_element.get_attribute("id")
 
 
 def extract_candidate_card_phone(card_element) -> str | None:
     """
     Reads the phone number straight out of the card's own DOM
-    attribute — never clicks anything (per this project's standing
-    rule: Shine already exposes it unmasked in the list view, unlike
-    JobHai/Naukri/Apna in the reference extension, which genuinely
-    need a click). Prefers data-full-mobile; falls back to
-    data-masked only if that value itself turns out not to be masked.
-    Mirrors content.js's shineCardAdapter() exactly.
+    attribute — never clicks anything. Prefers data-full-mobile; falls
+    back to data-masked only if that value itself turns out not to be
+    masked.
+
+    Kept for backwards compatibility; the crawl path now uses
+    peek_candidate_cards() / the atomic card snapshot instead.
     """
     phone_element = card_element.query_selector(_CARD_PHONE_SELECTOR)
     if phone_element is None:
         return None
 
     for attribute in ("data-full-mobile", "data-masked"):
-        raw = phone_element.get_attribute(attribute)
-        if not raw:
-            continue
-
-        cleaned = re.sub(r"^\+91-?", "", raw)
-        cleaned = re.sub(r"[^0-9]", "", cleaned)
-
-        if (
-            cleaned
-            and not _looks_masked(raw)
-            and not _looks_masked(cleaned)
-            and not _is_phone_ignored(cleaned)
-        ):
+        cleaned = _clean_phone(phone_element.get_attribute(attribute))
+        if cleaned:
             return cleaned
 
     return None
 
 
+# --- Step 1 of a page: peek (card ids + phones only, no text) ----------
+# One in-page call returns every card's id and phone attributes. The
+# crawler uses this to decide, BEFORE extracting any details, which
+# candidates are already known (local DB / White Force DB) and which are
+# new and worth extracting.
+_PEEK_JS = """
+(selector) => Array.from(document.querySelectorAll(selector)).map((card) => {
+  const a = card.querySelector("a.srp_action_btn--viewphone");
+  return {
+    id: card.id,
+    cid: a ? a.getAttribute("data-candidate-id") : null,
+    full: a ? a.getAttribute("data-full-mobile") : null,
+    masked: a ? a.getAttribute("data-masked") : null,
+  };
+})
+"""
+
+
+def _peek_rows(page) -> list:
+    raw = page.evaluate(_PEEK_JS, CANDIDATE_CARD_SELECTOR)
+    return [r for r in raw if _CANDIDATE_CARD_ID_PATTERN.match(r.get("id") or "")]
+
+
+def peek_candidate_cards(page, settle_timeout_ms: int = 4000) -> list[tuple[str, str | None]]:
+    """
+    Returns (card_id, phone) for every candidate card on the current
+    page, in DOM order, WITHOUT reading card text.
+
+    Waits briefly until the list has settled (same card ids on two
+    consecutive polls and each phone anchor belonging to its own card).
+    Cards that still have no phone anchor after that are scrolled into
+    view once and re-read, in case Shine renders them lazily; whatever
+    still has no usable phone is reported with phone=None.
+    """
+    deadline = time.monotonic() + settle_timeout_ms / 1000
+    last_ids = None
+    stable = 0
+    rows: list = []
+    while True:
+        rows = _peek_rows(page)
+        ids = tuple(r["id"] for r in rows)
+        stable = stable + 1 if ids == last_ids else 0
+        last_ids = ids
+        ready = all(r["cid"] and r["id"] == f"cnd_div_{r['cid']}" for r in rows)
+        if rows and stable >= 1 and (ready or stable >= 3):
+            break
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(300)
+
+    missing = [r["id"] for r in rows if not r["cid"]]
+    if missing:
+        for card_id in missing:
+            try:
+                el = page.query_selector(f"[id='{card_id}']")
+                if el is not None:
+                    el.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                continue
+        page.wait_for_timeout(500)
+        rows = _peek_rows(page)
+
+    return [
+        (r["id"], _clean_phone(r["full"]) or _clean_phone(r["masked"])) for r in rows
+    ]
+
+
+# --- Step 2 of a page: extract details for the wanted cards ------------
+# One round trip that reads everything about a card at the same instant.
+# Previously the id, the phone and the text were separate Playwright
+# calls; if Shine re-rendered the card in between, a record could end up
+# with one candidate's text and another's phone, or with empty text.
+# "cid" is the phone anchor's own data-candidate-id, which must equal the
+# card's id hash — a cheap integrity check that the DOM was not
+# mid-update when it was read.
+_CARD_SNAPSHOT_JS = """
+(card) => {
+  const a = card.querySelector("a.srp_action_btn--viewphone");
+  return {
+    id: card.id,
+    pg: parseInt(card.getAttribute("data-pg") || "0", 10),
+    text: card.innerText || "",
+    full: a ? a.getAttribute("data-full-mobile") : null,
+    masked: a ? a.getAttribute("data-masked") : null,
+    cid: a ? a.getAttribute("data-candidate-id") : null,
+  };
+}
+"""
+
+
+def _snapshot_card(page, card, expected_page: int | None = None) -> dict | None:
+    """
+    Returns a consistent snapshot of one card, retrying while the card
+    is still rendering. Returns None (after logging why) if it never
+    became consistent — the caller must skip such a card rather than
+    submit it with empty text or a mismatched phone.
+
+    A snapshot is accepted only if:
+      - the card text is long enough to be a real rendered card;
+      - if a phone anchor exists, its data-candidate-id matches the
+        card's own id (DOM not mid-update);
+      - (optional, _REQUIRE_CARD_PAGE_MATCH) data-pg matches the page
+        the pagination bar says we are on.
+    A card with no phone anchor at all is accepted after a couple of
+    attempts (phone simply stays None).
+    """
+    last_reason = "unknown"
+    for attempt in range(_SNAPSHOT_RETRIES):
+        try:
+            card.scroll_into_view_if_needed(timeout=2000)
+            snap = card.evaluate(_CARD_SNAPSHOT_JS)
+        except Exception as exc:
+            last_reason = f"snapshot call failed: {exc!r}"
+            page.wait_for_timeout(_SNAPSHOT_RETRY_DELAY_MS)
+            continue
+
+        text_len = len((snap.get("text") or "").strip())
+        cid = snap.get("cid")
+
+        if text_len < _MIN_CARD_TEXT_LEN:
+            last_reason = f"card text too short ({text_len} chars) — not rendered yet"
+        elif cid and snap.get("id") != f"cnd_div_{cid}":
+            last_reason = (
+                f"card id {snap.get('id')!r} does not match phone anchor "
+                f"candidate id {cid!r} — DOM mid-update"
+            )
+        elif not cid and attempt < 2:
+            last_reason = "phone anchor not present yet"
+        elif (
+            _REQUIRE_CARD_PAGE_MATCH
+            and expected_page is not None
+            and snap.get("pg") != expected_page
+        ):
+            last_reason = (
+                f"card data-pg={snap.get('pg')} but page is {expected_page} "
+                "— stale card from previous page"
+            )
+        else:
+            return snap
+
+        page.wait_for_timeout(_SNAPSHOT_RETRY_DELAY_MS)
+
+    try:
+        card_id = card.get_attribute("id")
+    except Exception:
+        card_id = "?"
+    logger.warning(
+        "Card %s never became consistent after %s attempts: %s",
+        card_id,
+        _SNAPSHOT_RETRIES,
+        last_reason,
+    )
+    return None
+
+
 # CONFIRMED (live test against the real extension backend's own server
-# logs): Ollama's structuring returns null for every field except phone
-# (which the backend takes straight from our own "phone" field, not
-# from Ollama at all) when "elements" is sent as an empty array — even
-# though "rawText" is a clean, well-formatted plain-text card. The
-# backend's structuring is built around the "elements" array (a
-# structured per-element DOM walk: text + attributes + tree position)
-# as its real signal, exactly as content.js's own buildPageElementsArray()
-# / buildImagesArray() / buildFilesArray() produce it for every other
-# portal's sendXCard(). This is that same logic, ported verbatim and
-# run live in-page via Playwright's evaluate() (rather than
-# hand-translated to Python) so the output is byte-for-byte what the
-# real extension would have produced — hand-porting DOM-walking logic
-# risks subtle mismatches that are hard to notice until the backend
-# silently produces nulls again.
+# logs): the backend's structuring is built around the "elements" array
+# (a structured per-element DOM walk) as its real signal. This is
+# content.js's buildPageElementsArray() / buildImagesArray() /
+# buildFilesArray() logic, ported verbatim and run live in-page via
+# Playwright's evaluate() so the output is byte-for-byte what the real
+# extension would have produced. Only used when capture_structured is on.
 _BUILD_STRUCTURED_DATA_JS = """
 (cardElement) => {
     function isElementActuallyVisible(el) {
@@ -565,49 +755,63 @@ _BUILD_STRUCTURED_DATA_JS = """
 
 def extract_candidate_cards_html(
     page,
+    capture_structured: bool = False,
+    only_card_ids: set | None = None,
 ) -> list[tuple[str, str | None, str, list, list, list]]:
     """
-    Returns (card_id, phone, raw_text, elements, images, files) for
-    every candidate card on the current page, in DOM order.
+    Returns (card_id, phone, raw_text, elements, images, files) for the
+    candidate cards on the current page, in DOM order. When
+    `only_card_ids` is given, only those cards are read (the crawler
+    passes the ones whose phone is not already known).
 
-    CONFIRMED against content.js's own sendShineCard(): what it sends
-    as "rawText" is `cardElement.innerText` — the plain visible text of
-    the card (name, experience, salary, location, current/previous
-    company, education, skills) — NOT the card's outerHTML. The
-    backend's LLM structuring is built to parse that plain-text shape;
-    handing it raw markup instead (tags, class names, inline styles,
-    SVG icon paths) buries the real content in noise the model was
-    never prompted to expect. inner_text() is Playwright's equivalent
-    of innerText (rendered text only, following visibility/CSS the
-    same way the browser does).
+    "rawText" is the card's innerText (name, experience, salary,
+    location, current/previous company, education, skills) — NOT its
+    outerHTML. elements/images/files are the structured DOM data
+    _BUILD_STRUCTURED_DATA_JS produces, only when capture_structured is
+    set (empty lists otherwise).
 
-    elements/images/files are the structured DOM data _BUILD_STRUCTURED
-    _DATA_JS produces — see that constant's docstring for why these
-    can't just be left empty.
-
-    card_id and phone are included alongside it since crawler/tasks.py
-    needs both for dedup/logging and the pre-submission duplicate
-    check, without a second pass over the page.
+    Each card is read as ONE atomic snapshot (id + text + phone in a
+    single in-page call) and only accepted once it is consistent: text
+    fully rendered, phone anchor belonging to the same card. A card
+    that never becomes consistent is skipped and logged — it is NEVER
+    returned with empty text, so empty/mismatched records cannot reach
+    submission from here.
 
     Each card is extracted independently, inside its own try/except —
     one card throwing (a detached DOM node, a JS error in the
-    structured-data walk) used to abort the entire page: the exception
-    propagated out of this whole function, crawler/tasks.py discarded
-    every card already extracted from the page (including ones that
-    worked fine), retried the identical unchanged DOM (which fails the
-    same way again), and after exhausting retries gave up on every
-    remaining page of the term, not just this one page. Now a single
-    bad card is skipped and logged; every other card on the page is
-    still saved.
+    structured-data walk) is skipped and logged; every other card on the
+    page is still returned.
     """
+    try:
+        expected_page = extract_page_info(page).current_page
+    except Exception:
+        expected_page = None
+
     results = []
+    skipped = 0
     for card in _candidate_card_elements(page):
+        if only_card_ids is not None:
+            try:
+                if card.get_attribute("id") not in only_card_ids:
+                    continue
+            except Exception:
+                continue
         try:
-            card_id = extract_candidate_card_id(card)
-            phone = extract_candidate_card_phone(card)
-            raw_text = card.inner_text()
-            structured = card.evaluate(_BUILD_STRUCTURED_DATA_JS)
+            snap = _snapshot_card(page, card, expected_page)
+            if snap is None:
+                skipped += 1
+                continue
+
+            card_id = snap["id"]
+            phone = _clean_phone(snap.get("full")) or _clean_phone(snap.get("masked"))
+            raw_text = snap["text"]
+            structured = (
+                card.evaluate(_BUILD_STRUCTURED_DATA_JS)
+                if capture_structured
+                else {"elements": [], "images": [], "files": []}
+            )
         except Exception:
+            skipped += 1
             logger.warning(
                 "Skipping one candidate card that failed to extract "
                 "(page otherwise continues normally)",
@@ -615,6 +819,13 @@ def extract_candidate_cards_html(
             )
             continue
 
+        logger.info(
+            "card=%s pg=%s text_len=%d phone=%s",
+            card_id,
+            snap.get("pg"),
+            len(raw_text),
+            phone,
+        )
         results.append(
             (
                 card_id,
@@ -624,5 +835,14 @@ def extract_candidate_cards_html(
                 structured["images"],
                 structured["files"],
             )
+        )
+
+    if skipped:
+        logger.warning(
+            "Page %s: %d card(s) skipped (never rendered consistently), "
+            "%d extracted.",
+            expected_page,
+            skipped,
+            len(results),
         )
     return results
