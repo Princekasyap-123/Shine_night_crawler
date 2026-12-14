@@ -94,6 +94,20 @@ def _wf_bulk_check_chunk(chunk: list) -> set:
     raise ExtensionSubmissionError(f"Bulk exists check failed after 3 attempts: {last_error}")
 
 
+def wf_mobile(phone) -> str | None:
+    """
+    `phone` as the 10-digit mobile the bulk API accepts, or None. The API
+    answers 422 for the WHOLE request if any one number has another
+    length, so nothing else may ever be sent to it.
+    """
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    return digits if len(digits) == 10 else None
+
+
 def phones_existing_in_db(phones, strict: bool = True) -> set:
     """
     Which of `phones` already exist in the White Force candidate DB.
@@ -107,7 +121,14 @@ def phones_existing_in_db(phones, strict: bool = True) -> set:
         that can't be answered must never block real extraction; the
         ATS still dedups on its side.
     """
-    unique = list(dict.fromkeys(str(p) for p in phones if p))
+    # mobile sent -> the phones (as the caller spelled them) it stands for.
+    # Unusable numbers are left out: they are reported as not existing.
+    spelled: dict = {}
+    for phone in phones:
+        mobile = wf_mobile(phone)
+        if mobile:
+            spelled.setdefault(mobile, set()).add(str(phone))
+    unique = list(spelled)
     size = max(1, settings.WF_BULK_CHECK_CHUNK_SIZE)
     found: set = set()
     for i in range(0, len(unique), size):
@@ -122,7 +143,7 @@ def phones_existing_in_db(phones, strict: bool = True) -> set:
                 len(chunk),
                 exc,
             )
-    return found
+    return {phone for mobile in found for phone in spelled.get(mobile, ())}
 
 
 def candidate_exists_in_db(phone: str) -> bool:

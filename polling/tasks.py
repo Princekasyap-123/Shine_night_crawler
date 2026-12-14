@@ -2,11 +2,12 @@ import logging
 from datetime import timedelta
 
 from celery import shared_task
+from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 
 from candidates.models import CandidateRecord
-from submission.client import ExtensionSubmissionError, phones_existing_in_db
+from submission.client import ExtensionSubmissionError, phones_existing_in_db, wf_mobile
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,26 @@ def poll_submitted_candidates():
     if not rows:
         return
 
+    # A number the API can't be asked about can never be confirmed.
+    unusable = {r.pk for r in rows if not wf_mobile(r.phone)}
+    if unusable:
+        CandidateRecord.objects.filter(pk__in=unusable, status=Status.SUBMITTED).update(
+            status=Status.FAILED,
+            failure_reason="phone number is not a 10-digit mobile",
+            resolved_at=now,
+        )
+        rows = [r for r in rows if r.pk not in unusable]
+
+    # One API call at a time, each applied on its own: a call that fails
+    # leaves only its own rows for the next tick instead of discarding
+    # the whole tick.
+    size = max(1, settings.WF_BULK_CHECK_CHUNK_SIZE)
+    for i in range(0, len(rows), size):
+        _check_chunk(rows[i : i + size], now)
+
+
+def _check_chunk(rows, now):
+    Status = CandidateRecord.Status
     try:
         landed = phones_existing_in_db([r.phone for r in rows], strict=True)
     except ExtensionSubmissionError as exc:
