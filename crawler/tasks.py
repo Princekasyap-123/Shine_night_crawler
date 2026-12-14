@@ -6,6 +6,7 @@ import redis
 from celery import shared_task
 from django.conf import settings
 from django.db.models import Q
+from django.utils import timezone
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from candidates.models import CandidateRecord
@@ -18,6 +19,7 @@ from crawler.browser import (
     wait_for_acceptable_load,
 )
 from crawler.extractors import shine as shine_extractor
+from polling.tasks import VERIFY_GIVE_UP_AFTER
 from sessions.models import CrawlSession
 from submission.client import phones_existing_in_db
 
@@ -151,11 +153,13 @@ def _plan_page(session, peek) -> PagePlan:
       1. cards this session already has a row for are ignored entirely;
       2. cards with no usable phone are recorded as FAILED (the ATS
          would reject them anyway);
-      3. a phone that is SUBMITTED or SUCCESS locally (any session), or
-         QUEUED in a session that is still running, is a duplicate — this
-         covers the gap between "extracted" and "landed in the White
-         Force DB". Nothing else counts: ALREADY_EXTRACTED rows were
-         never sent, and neither is a QUEUED row of a finished session;
+      3. a phone that is SUCCESS locally (any session), SUBMITTED within
+         the last VERIFY_GIVE_UP_AFTER, or QUEUED in a session that is
+         still running, is a duplicate — this covers the gap between
+         "extracted" and "landed in the White Force DB". Nothing else
+         counts: ALREADY_EXTRACTED rows were never sent, neither is a
+         QUEUED row of a finished session, and an older SUBMITTED row
+         has had its time to land;
       4. the remaining phones go to White Force's bulk exists API, 40
          per call; exists=true means already in their DB.
     Only the cards that survive all of this get their details extracted.
@@ -175,7 +179,11 @@ def _plan_page(session, peek) -> PagePlan:
     local_known = set(
         CandidateRecord.objects.filter(phone__in=[ph for _, ph in with_phone])
         .filter(
-            Q(status__in=[CandidateRecord.Status.SUBMITTED, CandidateRecord.Status.SUCCESS])
+            Q(status=CandidateRecord.Status.SUCCESS)
+            | Q(
+                status=CandidateRecord.Status.SUBMITTED,
+                submitted_at__gte=timezone.now() - VERIFY_GIVE_UP_AFTER,
+            )
             | Q(
                 status=CandidateRecord.Status.QUEUED,
                 session__status=CrawlSession.Status.RUNNING,
@@ -411,6 +419,25 @@ def crawl_search_term(self, session_id: int, search_term: str):
                     len(plan.already),
                     len(plan.no_phone),
                 )
+
+                # A term that mostly returns people we already have is not
+                # worth paging through: mark it done so the control loop
+                # moves on to the next one.
+                limit = settings.CRAWL_MAX_ALREADY_PER_TERM
+                if limit:
+                    already = session.candidates.filter(
+                        search_term=search_term,
+                        status=CandidateRecord.Status.ALREADY_EXTRACTED,
+                    ).count()
+                    if already > limit:
+                        logger.info(
+                            "Switching search term: %r has %d already known (limit %d)",
+                            search_term,
+                            already,
+                            limit,
+                        )
+                        finished = True
+                        break
 
                 if not shine_extractor.has_next_page(page):
                     finished = total_cards > 0 or (

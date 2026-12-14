@@ -308,6 +308,11 @@ DUPLICATE_CHECK_TIMEOUT_SECONDS = int(os.environ.get("DUPLICATE_CHECK_TIMEOUT_SE
 # dashboard.
 CRAWL_PAUSE_ON_BACKLOG = os.environ.get("CRAWL_PAUSE_ON_BACKLOG", "false").lower() == "true"
 
+# Once one search term has produced more than this many ALREADY_EXTRACTED
+# cards in a session, it is dropped for that session and the next term is
+# crawled. 0 disables the limit.
+CRAWL_MAX_ALREADY_PER_TERM = int(os.environ.get("CRAWL_MAX_ALREADY_PER_TERM", "150"))
+
 # How often automatic submission ticks (6 min), how big of a queue has
 # to build up before it starts submitting at all, and how many
 # candidates go out per batch once it does. Restored per explicit
