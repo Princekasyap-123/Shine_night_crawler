@@ -5,6 +5,7 @@ from datetime import datetime, timezone as dt_timezone
 import redis
 from celery import shared_task
 from django.conf import settings
+from django.db.models import Q
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from candidates.models import CandidateRecord
@@ -150,9 +151,11 @@ def _plan_page(session, peek) -> PagePlan:
       1. cards this session already has a row for are ignored entirely;
       2. cards with no usable phone are recorded as FAILED (the ATS
          would reject them anyway);
-      3. a phone that already has a non-FAILED row locally (any session)
-         is a duplicate — this covers the gap between "submitted" and
-         "landed in the White Force DB";
+      3. a phone that is SUBMITTED or SUCCESS locally (any session), or
+         QUEUED in a session that is still running, is a duplicate — this
+         covers the gap between "extracted" and "landed in the White
+         Force DB". Nothing else counts: ALREADY_EXTRACTED rows were
+         never sent, and neither is a QUEUED row of a finished session;
       4. the remaining phones go to White Force's bulk exists API, 40
          per call; exists=true means already in their DB.
     Only the cards that survive all of this get their details extracted.
@@ -171,7 +174,13 @@ def _plan_page(session, peek) -> PagePlan:
 
     local_known = set(
         CandidateRecord.objects.filter(phone__in=[ph for _, ph in with_phone])
-        .exclude(status=CandidateRecord.Status.FAILED)
+        .filter(
+            Q(status__in=[CandidateRecord.Status.SUBMITTED, CandidateRecord.Status.SUCCESS])
+            | Q(
+                status=CandidateRecord.Status.QUEUED,
+                session__status=CrawlSession.Status.RUNNING,
+            )
+        )
         .values_list("phone", flat=True)
     )
     # Fails open: if the White Force API is down, these phones are treated
