@@ -20,8 +20,8 @@ VERIFY_RECHECK_EVERY = timedelta(minutes=3)
 # After this long without ever appearing in the DB, the submission is
 # treated as failed (instead of sitting in SUBMITTED forever).
 VERIFY_GIVE_UP_AFTER = timedelta(minutes=60)
-# 5 bulk calls of 40 phones per tick at most.
-VERIFY_MAX_PER_TICK = 200
+# 25 bulk calls of 40 phones per tick at most.
+VERIFY_MAX_PER_TICK = 1000
 
 
 @shared_task
