@@ -420,25 +420,6 @@ def crawl_search_term(self, session_id: int, search_term: str):
                     len(plan.no_phone),
                 )
 
-                # A term that mostly returns people we already have is not
-                # worth paging through: mark it done so the control loop
-                # moves on to the next one.
-                limit = settings.CRAWL_MAX_ALREADY_PER_TERM
-                if limit:
-                    already = session.candidates.filter(
-                        search_term=search_term,
-                        status=CandidateRecord.Status.ALREADY_EXTRACTED,
-                    ).count()
-                    if already > limit:
-                        logger.info(
-                            "Switching search term: %r has %d already known (limit %d)",
-                            search_term,
-                            already,
-                            limit,
-                        )
-                        finished = True
-                        break
-
                 if not shine_extractor.has_next_page(page):
                     finished = total_cards > 0 or (
                         _count_empty_attempt(session_id, search_term) >= _MAX_EMPTY_ATTEMPTS
