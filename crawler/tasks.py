@@ -19,6 +19,7 @@ from crawler.browser import (
     wait_for_acceptable_load,
 )
 from crawler.extractors import shine as shine_extractor
+from crawler.locations import LOCATION_VALUES, slice_label
 from polling.tasks import VERIFY_GIVE_UP_AFTER
 from sessions.models import CrawlSession
 from submission.client import phones_existing_in_db
@@ -79,6 +80,24 @@ def _count_empty_attempt(session_id: int, term: str) -> int:
 
 def done_terms_for_session(session_id: int) -> set:
     return {t.decode() for t in _redis_client().smembers(_done_terms_key(session_id))}
+
+
+# Across nights: when each search slice (term, or "term @ city") was last
+# crawled to its end. control.tasks.next_search_term puts slices finished
+# within CRAWLER_SLICE_COOLDOWN_DAYS behind the rest, so successive nights
+# move down the city list instead of re-reading the same top slices.
+_SLICES_FINISHED_AT_KEY = "crawler:slices:finished_at"
+
+
+def _record_slice_finished(label: str) -> None:
+    _redis_client().zadd(_SLICES_FINISHED_AT_KEY, {label: timezone.now().timestamp()})
+
+
+def slices_finished_since(cutoff_timestamp: float) -> set:
+    return {
+        s.decode()
+        for s in _redis_client().zrangebyscore(_SLICES_FINISHED_AT_KEY, cutoff_timestamp, "+inf")
+    }
 
 
 @shared_task
@@ -302,9 +321,10 @@ def _should_stop_crawling(session) -> bool:
 
 
 @shared_task(bind=True, time_limit=4 * 3600, soft_time_limit=4 * 3600 - 60)
-def crawl_search_term(self, session_id: int, search_term: str):
+def crawl_search_term(self, session_id: int, term: str, location: str | None = None):
     """
-    Runs one search term to completion: opens a single browser session,
+    Runs one search slice to completion — a term, optionally limited to
+    one city (a label from crawler/locations.py): opens a single browser session,
     paginates through every results page for that term, and for each
     page:
 
@@ -320,6 +340,14 @@ def crawl_search_term(self, session_id: int, search_term: str):
     backlog pause/resume check both operate between task runs rather
     than mid-crawl.
     """
+    # The slice's name ("term" or "term @ city") is used for logging, the
+    # candidates' search_term and the done bookkeeping from here on.
+    search_term = slice_label(term, location)
+    location_value = LOCATION_VALUES.get(location) if location else None
+    if location and location_value is None:
+        logger.error("Unknown location %r for %r, skipping", location, term)
+        return
+
     session = CrawlSession.objects.get(pk=session_id)
 
     if session.status != CrawlSession.Status.RUNNING:
@@ -342,7 +370,11 @@ def crawl_search_term(self, session_id: int, search_term: str):
 
             try:
                 shine_extractor.submit_keyword_search(
-                    page, search_term, timeout_ms=settings.CRAWLER_PAGE_LOAD_TIMEOUT_MS
+                    page,
+                    term,
+                    timeout_ms=settings.CRAWLER_PAGE_LOAD_TIMEOUT_MS,
+                    location_value=location_value,
+                    sort_by_freshness=settings.CRAWLER_SORT_BY_FRESHNESS,
                 )
             except Exception:
                 # A failure here means this term just doesn't get crawled
@@ -460,6 +492,7 @@ def crawl_search_term(self, session_id: int, search_term: str):
             )
             if finished:
                 _mark_term_done(session_id, search_term)
+                _record_slice_finished(search_term)
 
     except SessionExpiredError:
         # Deliberately not retried: retrying against an expired login

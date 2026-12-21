@@ -6,6 +6,7 @@ from rest_framework.views import APIView
 
 from candidates.models import CandidateRecord
 from crawler.tasks import SHINE_SESSION_CHECKED_AT_KEY, SHINE_SESSION_VALID_KEY
+from polling.tasks import check_session_success
 from sessions.models import CrawlSession
 
 from .serializers import CandidateRecordSerializer, CrawlSessionStatsSerializer
@@ -31,6 +32,20 @@ class SessionStatsDetailView(RetrieveAPIView):
 
     queryset = CrawlSession.objects.all()
     serializer_class = CrawlSessionStatsSerializer
+
+
+class SessionCheckSuccessView(APIView):
+    """
+    Dashboard's "Check for success" button: checks right now whether this
+    session's SUBMITTED candidates have landed in the White Force DB,
+    instead of waiting for the periodic poll. Works for any session,
+    running or finished.
+    """
+
+    def post(self, request, pk):
+        if not CrawlSession.objects.filter(pk=pk).exists():
+            return Response({"detail": "Session not found."}, status=404)
+        return Response(check_session_success(pk))
 
 
 class SessionStatsListView(ListAPIView):

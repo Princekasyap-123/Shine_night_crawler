@@ -307,7 +307,86 @@ def go_to_next_page(page, timeout_ms: int = 30000) -> None:
         )
 
 
-def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> None:
+# "Current Location" is a jQuery multiple-select widget: the real
+# <select id="id_Loc_DropDownList"> is hidden and the visible list is a
+# set of checkboxes inside .ms-drop. Clicking those (rather than setting
+# the hidden <select>) lets Shine's own JS fill the form exactly as it
+# does for a recruiter.
+_LOCATION_WIDGET_SELECTOR = "li.location-tag .ms-parent.cls_location"
+_LOCATION_OPENER_SELECTOR = f"{_LOCATION_WIDGET_SELECTOR} button.ms-choice"
+_LOCATION_OPTION_SELECTOR = (
+    f"{_LOCATION_WIDGET_SELECTOR} .ms-drop "
+    "input[name='selectItemLoc_DropDownList'][value='{value}']"
+)
+# "Include candidates who prefer to relocate to above locations" — on by
+# default. Left on, a city search also returns everyone willing to move
+# there, so the city slices overlap heavily; off, each slice is only the
+# candidates currently in that city.
+_PREFERRED_LOCATION_CHECKBOX_SELECTOR = "#checkbox-id_prefered_location"
+
+
+def _set_current_location(page, location_value: str) -> None:
+    page.click(_LOCATION_OPENER_SELECTOR)
+    option = page.locator(_LOCATION_OPTION_SELECTOR.format(value=location_value)).first
+    option.check()
+    # Close the dropdown so it does not cover the submit button.
+    page.keyboard.press("Escape")
+    page.click("h1", force=True)
+
+    selected = page.evaluate(
+        "() => Array.from(document.querySelectorAll('#id_Loc_DropDownList option:checked'))"
+        ".map(o => o.value)"
+    )
+    if location_value not in selected:
+        raise ValueError(
+            f"Could not select location {location_value!r} in Shine's search "
+            f"form (selected: {selected!r}) — the location widget may have changed."
+        )
+
+    page.evaluate(
+        """(selector) => {
+            const box = document.querySelector(selector);
+            if (box && box.checked) {
+                box.checked = false;
+                box.dispatchEvent(new Event('change', {bubbles: true}));
+            }
+        }""",
+        _PREFERRED_LOCATION_CHECKBOX_SELECTOR,
+    )
+
+
+# "Sort By" in the collapsed "Additional Parameters" section: "" is
+# Relevance (Shine's default), "1" is Freshness. The section is hidden, so
+# the value is set directly — the select is a plain form field (name="sort").
+_SORT_SELECT_SELECTOR = "select[name='sort']"
+_SORT_FRESHNESS_VALUE = "1"
+
+
+def _set_sort_by_freshness(page) -> None:
+    value = page.evaluate(
+        """([selector, value]) => {
+            const select = document.querySelector(selector);
+            if (!select) return null;
+            select.value = value;
+            select.dispatchEvent(new Event('change', {bubbles: true}));
+            return select.value;
+        }""",
+        [_SORT_SELECT_SELECTOR, _SORT_FRESHNESS_VALUE],
+    )
+    if value != _SORT_FRESHNESS_VALUE:
+        raise ValueError(
+            f"Could not set 'Sort By: Freshness' ({_SORT_SELECT_SELECTOR}) in "
+            f"Shine's search form (got {value!r}) — the form may have changed."
+        )
+
+
+def submit_keyword_search(
+    page,
+    search_term: str,
+    timeout_ms: int = 30000,
+    location_value: str | None = None,
+    sort_by_freshness: bool = False,
+) -> None:
     """
     Fills in and submits the "Any of these keywords" search, waiting
     for Shine to redirect to the resulting "?suid=<hash>" results
@@ -320,7 +399,23 @@ def submit_keyword_search(page, search_term: str, timeout_ms: int = 30000) -> No
     Raises a clear TimeoutError if the "?suid=" redirect never happens
     within timeout_ms, rather than silently treating whatever page is
     currently loaded as search results.
+
+    With location_value set (a Shine city id, see crawler/locations.py)
+    the search is limited to candidates currently in that city. If the
+    city cannot be selected this raises instead of running the search
+    unfiltered.
+
+    With sort_by_freshness the results are ordered newest/most recently
+    updated first instead of by relevance. Only the first ~45 pages of a
+    search are reachable, and under relevance sort those pages barely
+    change from night to night; under freshness they show the people who
+    joined or updated since the last crawl.
     """
+    if location_value:
+        _set_current_location(page, location_value)
+    if sort_by_freshness:
+        _set_sort_by_freshness(page)
+
     keyword_input = page.query_selector(_ANY_KEYWORD_INPUT_SELECTOR)
     if keyword_input is None:
         raise ValueError(

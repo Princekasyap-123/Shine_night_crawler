@@ -11,6 +11,8 @@ tonight's round-robin rotation.
 """
 
 ROTATION_CURSOR_KEY_TEMPLATE = "control:rotation:cursor:{session_id}"
+# Per session: how many times each search slice has been dispatched.
+SLICE_ATTEMPTS_KEY_TEMPLATE = "control:rotation:attempts:{session_id}"
 # Generously covers a full 10pm-5am night; the key is scoped to one
 # session's id so a stale TTL past sunrise is harmless either way.
 ROTATION_CURSOR_TTL_SECONDS = 12 * 60 * 60
@@ -18,3 +20,7 @@ ROTATION_CURSOR_TTL_SECONDS = 12 * 60 * 60
 
 def rotation_cursor_key(session_id: int) -> str:
     return ROTATION_CURSOR_KEY_TEMPLATE.format(session_id=session_id)
+
+
+def slice_attempts_key(session_id: int) -> str:
+    return SLICE_ATTEMPTS_KEY_TEMPLATE.format(session_id=session_id)

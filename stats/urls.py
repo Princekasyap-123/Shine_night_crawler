@@ -11,6 +11,11 @@ urlpatterns = [
         name="stats-session-detail",
     ),
     path(
+        "sessions/<int:pk>/check-success/",
+        views.SessionCheckSuccessView.as_view(),
+        name="stats-session-check-success",
+    ),
+    path(
         "candidates/last-night/",
         views.LastNightCandidatesView.as_view(),
         name="stats-candidates-last-night",

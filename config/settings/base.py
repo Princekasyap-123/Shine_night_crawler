@@ -271,6 +271,20 @@ CRAWLER_CAPTURE_ELEMENTS = (
 # sleeps and rechecks before fetching the next page, on top of the
 # cgroup's hard CPUQuota cap.
 CRAWLER_MAX_LOAD_AVERAGE = float(os.environ.get("CRAWLER_MAX_LOAD_AVERAGE", "2.0"))
+# Split each search term by city (crawler/locations.py, top tier first) so
+# each city gets its own ~45 result pages instead of one capped search.
+CRAWLER_LOCATION_SLICING = (
+    os.environ.get("CRAWLER_LOCATION_SLICING", "true").lower() == "true"
+)
+# Order search results by Freshness instead of Relevance, so the ~45 pages
+# Shine shows per search start with the most recently joined/updated
+# candidates — the ones least likely to be in the White Force DB already.
+CRAWLER_SORT_BY_FRESHNESS = (
+    os.environ.get("CRAWLER_SORT_BY_FRESHNESS", "true").lower() == "true"
+)
+# A slice crawled to its end is put behind the others for this many days,
+# so later nights move on down the city list.
+CRAWLER_SLICE_COOLDOWN_DAYS = float(os.environ.get("CRAWLER_SLICE_COOLDOWN_DAYS", "3"))
 
 # How often the control heartbeat re-evaluates backlog/pause state and
 # considers dispatching the next search term. Deliberately much

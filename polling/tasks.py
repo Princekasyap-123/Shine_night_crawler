@@ -1,4 +1,5 @@
 import logging
+import time
 from datetime import timedelta
 
 from celery import shared_task
@@ -59,15 +60,7 @@ def poll_submitted_candidates():
     if not rows:
         return
 
-    # A number the API can't be asked about can never be confirmed.
-    unusable = {r.pk for r in rows if not wf_mobile(r.phone)}
-    if unusable:
-        CandidateRecord.objects.filter(pk__in=unusable, status=Status.SUBMITTED).update(
-            status=Status.FAILED,
-            failure_reason="phone number is not a 10-digit mobile",
-            resolved_at=now,
-        )
-        rows = [r for r in rows if r.pk not in unusable]
+    rows = _fail_unusable(rows, now)
 
     # One API call at a time, each applied on its own: a call that fails
     # leaves only its own rows for the next tick instead of discarding
@@ -77,7 +70,77 @@ def poll_submitted_candidates():
         _check_chunk(rows[i : i + size], now)
 
 
+def _fail_unusable(rows, now):
+    """A number the API can't be asked about can never be confirmed:
+    mark those FAILED and return the rest."""
+    Status = CandidateRecord.Status
+    unusable = {r.pk for r in rows if not wf_mobile(r.phone)}
+    if unusable:
+        CandidateRecord.objects.filter(pk__in=unusable, status=Status.SUBMITTED).update(
+            status=Status.FAILED,
+            failure_reason="phone number is not a 10-digit mobile",
+            resolved_at=now,
+        )
+    return [r for r in rows if r.pk not in unusable]
+
+
+def check_session_success(session_id, time_budget_seconds=40):
+    """
+    Manual "Check for success" for one session (dashboard button).
+    Checks every SUBMITTED candidate of that session right now, with no
+    minimum age or re-check wait, using the same rules as the periodic
+    poll (found -> SUCCESS, not found 60 min after submission -> FAILED).
+
+    Stops starting new API calls once time_budget_seconds is used up, so
+    the web request stays inside the web server's timeout; whatever is
+    left is reported as not_checked and is picked up by clicking again.
+    """
+    Status = CandidateRecord.Status
+    now = timezone.now()
+    started = time.monotonic()
+
+    rows = list(
+        CandidateRecord.objects.filter(session_id=session_id, status=Status.SUBMITTED)
+        .exclude(phone__isnull=True)
+        .exclude(phone="")
+        .order_by("submitted_at")
+    )
+    result = {
+        "checked": 0,
+        "success": 0,
+        "still_submitted": 0,
+        "failed": 0,
+        "not_checked": 0,
+        "api_errors": 0,
+    }
+
+    usable = _fail_unusable(rows, now)
+    result["failed"] += len(rows) - len(usable)
+    result["checked"] += len(rows) - len(usable)
+
+    size = max(1, settings.WF_BULK_CHECK_CHUNK_SIZE)
+    for i in range(0, len(usable), size):
+        chunk = usable[i : i + size]
+        if time.monotonic() - started > time_budget_seconds:
+            result["not_checked"] += len(usable) - i
+            break
+        counts = _check_chunk(chunk, now)
+        if counts is None:
+            result["api_errors"] += 1
+            result["not_checked"] += len(chunk)
+            continue
+        landed, still_missing, gave_up = counts
+        result["checked"] += len(chunk)
+        result["success"] += landed
+        result["still_submitted"] += still_missing
+        result["failed"] += gave_up
+    return result
+
+
 def _check_chunk(rows, now):
+    """Checks one bulk-API call's worth of rows and applies the result.
+    Returns (landed, still_missing, gave_up), or None if the API call
+    failed (nothing changed)."""
     Status = CandidateRecord.Status
     try:
         landed = phones_existing_in_db([r.phone for r in rows], strict=True)
@@ -85,7 +148,7 @@ def _check_chunk(rows, now):
         logger.warning(
             "Success check failed for %s candidates, will retry: %s", len(rows), exc
         )
-        return
+        return None
 
     CandidateRecord.objects.filter(
         pk__in=[r.pk for r in rows if r.phone in landed], status=Status.SUBMITTED
@@ -104,6 +167,11 @@ def _check_chunk(rows, now):
 
     logger.info(
         "Success check: %d landed, %d still missing, %d gave up",
+        len(rows) - len(missing),
+        len(missing) - len(expired),
+        len(expired),
+    )
+    return (
         len(rows) - len(missing),
         len(missing) - len(expired),
         len(expired),

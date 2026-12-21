@@ -505,6 +505,7 @@
         <div class="crawl-control-row">
             <button class="btn btn-start" id="start-crawl-btn">&#9654; Start Crawling</button>
             <button class="btn btn-stop" id="stop-crawl-btn">&#9632; Stop Crawling</button>
+            <button class="btn btn-accent" id="check-success-btn" title="Check now whether this session's submitted candidates have reached the White Force DB" disabled>&#10003; Check for success</button>
             <span class="status-text" id="crawl-live-indicator"></span>
             <div class="spacer" style="flex: 1;"></div>
             <span class="form-msg" id="crawl-control-msg"></span>
@@ -623,6 +624,7 @@
         statGrid: document.getElementById("stat-grid"),
         startCrawlBtn: document.getElementById("start-crawl-btn"),
         stopCrawlBtn: document.getElementById("stop-crawl-btn"),
+        checkSuccessBtn: document.getElementById("check-success-btn"),
         crawlLiveIndicator: document.getElementById("crawl-live-indicator"),
         crawlControlMsg: document.getElementById("crawl-control-msg"),
         termChipList: document.getElementById("term-chip-list"),
@@ -652,6 +654,7 @@
     let currentCandidates = [];
     let phoneFilterTimer = null;
     let selectedIds = new Set();
+    let checkSuccessRunning = false;
 
     /* ---------- Theme ---------- */
     function initTheme() {
@@ -713,24 +716,40 @@
     }
 
     /* ---------- Sessions ---------- */
-    async function loadSessions() {
+    // Fills the session dropdown and selects preferredId when it exists
+    // (else the newest session). Returns the id that ended up selected.
+    async function loadSessions(preferredId) {
         const sessions = await getJSON(API_BASE + "/sessions/");
         el.sessionSelect.innerHTML = "";
-        sessions.forEach(function (s, i) {
-            const opt = document.createElement("option");
-            opt.value = s.id;
-            const started = fmtDate(s.started_at);
-            opt.textContent = "#" + s.id + " — " + s.status + " (" + s.triggered_by + ") — " + started;
-            if (i === 0) opt.selected = true;
-            el.sessionSelect.appendChild(opt);
-        });
         if (sessions.length === 0) {
             const opt = document.createElement("option");
             opt.textContent = "No sessions yet";
             el.sessionSelect.appendChild(opt);
             return null;
         }
-        return sessions[0].id;
+        const wanted = sessions.find(function (s) { return String(s.id) === String(preferredId); });
+        const selectedId = wanted ? wanted.id : sessions[0].id;
+        sessions.forEach(function (s) {
+            const opt = document.createElement("option");
+            opt.value = s.id;
+            const started = fmtDate(s.started_at);
+            opt.textContent = "#" + s.id + " — " + s.status + " (" + s.triggered_by + ") — " + started;
+            if (s.id === selectedId) opt.selected = true;
+            el.sessionSelect.appendChild(opt);
+        });
+        return selectedId;
+    }
+
+    // The open session is kept in the page URL (?session=ID), so a browser
+    // refresh reopens the same session instead of jumping to the newest.
+    function sessionFromUrl() {
+        return new URLSearchParams(window.location.search).get("session");
+    }
+
+    function rememberSessionInUrl(sessionId) {
+        const url = new URL(window.location.href);
+        url.searchParams.set("session", sessionId);
+        window.history.replaceState(null, "", url);
     }
 
     /* ---------- Session detail / stat tiles ---------- */
@@ -760,6 +779,12 @@
             statTile("success", "Success", counts.success || 0) +
             statTile("failed", "Failed", counts.failed || 0) +
             statTile("already_extracted", "Already Extracted", counts.already_extracted || 0);
+
+        if (!checkSuccessRunning) {
+            const pending = counts.submitted || 0;
+            el.checkSuccessBtn.disabled = pending === 0;
+            el.checkSuccessBtn.innerHTML = "&#10003; Check for success" + (pending ? " (" + pending + " submitted)" : "");
+        }
     }
 
     function field(label, value) {
@@ -1001,7 +1026,7 @@
             }
             el.crawlControlMsg.textContent = "Started session #" + data.id + ".";
             el.crawlControlMsg.classList.add("ok");
-            await loadSessions();
+            await loadSessions(data.id);
             el.sessionSelect.value = data.id;
             await loadAllForSession(data.id);
         } catch (e) {
@@ -1024,12 +1049,42 @@
             }
             el.crawlControlMsg.textContent = "Stopped session #" + data.id + ".";
             el.crawlControlMsg.classList.add("ok");
-            await loadSessions();
+            await loadSessions(currentSessionId);
             if (currentSessionId) await loadAllForSession(currentSessionId);
         } catch (e) {
             el.crawlControlMsg.textContent = "Request failed: " + e.message;
         } finally {
             pollCrawlState();
+        }
+    });
+
+    /* ---------- Check for success (per session) ---------- */
+    el.checkSuccessBtn.addEventListener("click", async function () {
+        if (!currentSessionId || checkSuccessRunning) return;
+        const sessionId = currentSessionId;
+        checkSuccessRunning = true;
+        el.checkSuccessBtn.disabled = true;
+        el.checkSuccessBtn.textContent = "Checking…";
+        el.crawlControlMsg.textContent = "";
+        el.crawlControlMsg.classList.remove("ok");
+        try {
+            const res = await apiFetch(API_BASE + "/sessions/" + sessionId + "/check-success/", { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) {
+                el.crawlControlMsg.textContent = data.detail || "Success check failed.";
+                return;
+            }
+            let msg = "Session #" + sessionId + ": checked " + data.checked +
+                " — " + data.success + " success, " + data.still_submitted + " not in DB yet, " + data.failed + " failed.";
+            if (data.not_checked) msg += " " + data.not_checked + " not checked yet, click again.";
+            if (data.api_errors) msg += " (" + data.api_errors + " API call(s) failed.)";
+            el.crawlControlMsg.textContent = msg;
+            if (!data.api_errors) el.crawlControlMsg.classList.add("ok");
+        } catch (e) {
+            el.crawlControlMsg.textContent = "Request failed: " + e.message;
+        } finally {
+            checkSuccessRunning = false;
+            if (String(currentSessionId) === String(sessionId)) await loadAllForSession(sessionId);
         }
     });
 
@@ -1080,6 +1135,7 @@
     /* ---------- Orchestration ---------- */
     async function loadAllForSession(sessionId) {
         currentSessionId = sessionId;
+        rememberSessionInUrl(sessionId);
         await Promise.all([
             loadSessionDetail(sessionId),
             loadCandidates(sessionId),
@@ -1132,8 +1188,8 @@
     async function init() {
         initTheme();
         try {
-            const latestId = await loadSessions();
-            if (latestId) await loadAllForSession(latestId);
+            const sessionId = await loadSessions(sessionFromUrl());
+            if (sessionId) await loadAllForSession(sessionId);
         } catch (e) {
             el.sessionMeta.innerHTML = '<span class="empty-state">Could not load dashboard data: ' + escapeHtml(e.message) + "</span>";
         }

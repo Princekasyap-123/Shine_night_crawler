@@ -9,11 +9,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from candidates.models import CandidateRecord
-from control.redis_keys import ROTATION_CURSOR_TTL_SECONDS, rotation_cursor_key
+from control.redis_keys import ROTATION_CURSOR_TTL_SECONDS, slice_attempts_key
 from crawler.browser import is_browser_session_active
 from crawler.models import SearchTerm
 from crawler.positions import sync_from_api
-from crawler.tasks import crawl_search_term, done_terms_for_session
+from crawler.locations import TIERS, slice_label
+from crawler.tasks import crawl_search_term, done_terms_for_session, slices_finished_since
 from sessions.models import CrawlSession
 
 logger = logging.getLogger(__name__)
@@ -67,38 +68,81 @@ def is_within_submission_window(now=None) -> bool:
     return current >= start or current < end
 
 
-def next_search_term(session_id: int) -> str | None:
+# A slice dispatched this many times in one session without reaching its
+# end (search failed to submit, extraction kept failing, ...) is left for
+# the next night rather than retried all night.
+_MAX_SLICE_ATTEMPTS_PER_SESSION = 3
+
+
+def _ordered_slices(terms: list[str]) -> list[tuple[str, str | None]]:
     """
-    Round-robins through the dashboard-managed SearchTerm rows
-    (is_active=True only) using a Redis counter scoped to this
-    session. INCR is atomic, so this is safe even if two control ticks
-    somehow overlap. Terms are ordered by SearchTerm.Meta.ordering
-    (alphabetical) so the rotation order stays stable across ticks
-    even as terms are added/removed mid-session.
+    Every (term, city) search in crawl order: tier-1 cities first, then
+    tier 2, then tier 3, each city across all terms, and finally each
+    term with no location filter. Without location slicing it is just
+    the terms.
+    """
+    if not settings.CRAWLER_LOCATION_SLICING:
+        return [(term, None) for term in terms]
+    slices = [
+        (term, location)
+        for tier in TIERS
+        for location, _value in tier
+        for term in terms
+    ]
+    slices.extend((term, None) for term in terms)
+    return slices
+
+
+def next_search_term(session_id: int) -> tuple[str, str | None] | None:
+    """
+    Picks the next search slice — a (term, city) pair, city None for an
+    unfiltered search — from the dashboard-managed SearchTerm rows
+    (is_active=True only).
+
+    Shine shows at most ~45 pages per search, so one search per term
+    keeps returning the same, already-known candidates. Splitting each
+    term by city gives every city its own ~45 pages. Slices go in tier
+    order (see crawler/locations.py), skipping:
+      - slices already crawled to their end in this session;
+      - slices that already failed _MAX_SLICE_ATTEMPTS_PER_SESSION times
+        in this session.
+    Slices finished on a recent night (CRAWLER_SLICE_COOLDOWN_DAYS) are
+    moved behind the others, so each night continues further down the
+    list instead of starting over at the same top cities.
     """
     terms = list(
         SearchTerm.objects.filter(is_active=True).values_list("term", flat=True)
     )
-    # With dozens of terms (synced from the positions API) only the first few
-    # fit into one night. A fixed alphabetical order would crawl the same
-    # ones every night, so the order is shuffled — but with the session id as
-    # the seed, which keeps it stable for the whole session (the rotation
-    # cursor below depends on that) and different from night to night.
+    # Seeded with the session id: stable for the whole session, different
+    # from night to night.
     random.Random(session_id).shuffle(terms)
-    # Terms already crawled to their last page in this session are skipped
-    # (crawler.tasks marks them done) so a finished term is not re-run all
-    # night with every card dropped by the session's dedup.
-    done = done_terms_for_session(session_id)
-    terms = [term for term in terms if term not in done]
-    if not terms:
-        return None
+    slices = _ordered_slices(terms)
 
     client = _redis_client()
-    key = rotation_cursor_key(session_id)
-    index = client.incr(key) - 1
-    client.expire(key, ROTATION_CURSOR_TTL_SECONDS)
+    attempts_key = slice_attempts_key(session_id)
+    attempts = {
+        k.decode(): int(v) for k, v in client.hgetall(attempts_key).items()
+    }
+    done = done_terms_for_session(session_id)
+    slices = [
+        (term, location)
+        for term, location in slices
+        if slice_label(term, location) not in done
+        and attempts.get(slice_label(term, location), 0) < _MAX_SLICE_ATTEMPTS_PER_SESSION
+    ]
+    if not slices:
+        return None
 
-    return terms[index % len(terms)]
+    cutoff = (
+        timezone.now() - timedelta(days=settings.CRAWLER_SLICE_COOLDOWN_DAYS)
+    ).timestamp()
+    recently_finished = slices_finished_since(cutoff)
+    fresh = [s for s in slices if slice_label(*s) not in recently_finished]
+    chosen = (fresh or slices)[0]
+
+    client.hincrby(attempts_key, slice_label(*chosen), 1)
+    client.expire(attempts_key, ROTATION_CURSOR_TTL_SECONDS)
+    return chosen
 
 
 @shared_task
@@ -230,8 +274,8 @@ def dispatch_next_crawl(session_id: int):
         logger.debug("Session #%s: a crawl is already in progress, skipping dispatch", session_id)
         return
 
-    term = next_search_term(session_id)
-    if term is None:
+    next_slice = next_search_term(session_id)
+    if next_slice is None:
         logger.info(
             "Session #%s: no search terms left to crawl (none active, or all "
             "already done in this session)",
@@ -241,6 +285,7 @@ def dispatch_next_crawl(session_id: int):
 
     # Expires after one tick: with the crawl worker down, dispatches are
     # dropped instead of piling up one per tick.
+    term, location = next_slice
     crawl_search_term.apply_async(
-        (session_id, term), expires=settings.CONTROL_TICK_INTERVAL_SECONDS
+        (session_id, term, location), expires=settings.CONTROL_TICK_INTERVAL_SECONDS
     )
