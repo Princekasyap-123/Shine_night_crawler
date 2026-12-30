@@ -77,17 +77,18 @@ _MAX_SLICE_ATTEMPTS_PER_SESSION = 3
 def _ordered_slices(terms: list[str]) -> list[tuple[str, str | None]]:
     """
     Every (term, city) search in crawl order: tier-1 cities first, then
-    tier 2, then tier 3, each city across all terms, and finally each
-    term with no location filter. Without location slicing it is just
-    the terms.
+    tier 2, then tier 3, and finally each term with no location filter.
+    Within a tier each term goes through all of the tier's cities before
+    the next term, so a night spreads over many cities instead of
+    spending hours on one. Without location slicing it is just the terms.
     """
     if not settings.CRAWLER_LOCATION_SLICING:
         return [(term, None) for term in terms]
     slices = [
         (term, location)
         for tier in TIERS
-        for location, _value in tier
         for term in terms
+        for location, _value in tier
     ]
     slices.extend((term, None) for term in terms)
     return slices

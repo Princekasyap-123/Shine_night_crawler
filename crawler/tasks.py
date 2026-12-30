@@ -1,4 +1,5 @@
 import logging
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone as dt_timezone
 
@@ -320,6 +321,17 @@ def _should_stop_crawling(session) -> bool:
     )
 
 
+def _slice_is_saturated(recent_pages) -> bool:
+    """True once the last CRAWLER_SLICE_SKIP_WINDOW_PAGES pages together
+    were at least CRAWLER_SLICE_SKIP_ALREADY_PERCENT % already known."""
+    threshold = settings.CRAWLER_SLICE_SKIP_ALREADY_PERCENT
+    if not threshold or len(recent_pages) < recent_pages.maxlen:
+        return False
+    seen = sum(c for c, _ in recent_pages)
+    known = sum(k for _, k in recent_pages)
+    return seen > 0 and known * 100 >= threshold * seen
+
+
 @shared_task(bind=True, time_limit=4 * 3600, soft_time_limit=4 * 3600 - 60)
 def crawl_search_term(self, session_id: int, term: str, location: str | None = None):
     """
@@ -394,6 +406,9 @@ def crawl_search_term(self, session_id: int, term: str, location: str | None = N
             # True only when this term genuinely ran out of pages (not when it
             # was stopped, errored out or hit a transient failure).
             finished = False
+            # (cards, already known) of the last few pages, for the
+            # saturated-slice check.
+            recent_pages = deque(maxlen=settings.CRAWLER_SLICE_SKIP_WINDOW_PAGES)
 
             while True:
                 # Re-checked every page, not just once at task start —
@@ -451,6 +466,22 @@ def crawl_search_term(self, session_id: int, term: str, location: str | None = N
                     len(plan.already),
                     len(plan.no_phone),
                 )
+
+                # Mostly people we already have: move on to the next slice
+                # (usually another city) instead of paging to the end.
+                recent_pages.append((len(peek), len(plan.already)))
+                if _slice_is_saturated(recent_pages):
+                    seen = sum(c for c, _ in recent_pages)
+                    known = sum(k for _, k in recent_pages)
+                    logger.info(
+                        "Skipping %r after page %s: %d of the last %d cards already known",
+                        search_term,
+                        page_number,
+                        known,
+                        seen,
+                    )
+                    finished = True
+                    break
 
                 if not shine_extractor.has_next_page(page):
                     finished = total_cards > 0 or (

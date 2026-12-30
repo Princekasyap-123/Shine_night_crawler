@@ -285,6 +285,17 @@ CRAWLER_SORT_BY_FRESHNESS = (
 # A slice crawled to its end is put behind the others for this many days,
 # so later nights move on down the city list.
 CRAWLER_SLICE_COOLDOWN_DAYS = float(os.environ.get("CRAWLER_SLICE_COOLDOWN_DAYS", "3"))
+# A slice whose last CRAWLER_SLICE_SKIP_WINDOW_PAGES pages were together
+# at least CRAWLER_SLICE_SKIP_ALREADY_PERCENT % already-known candidates
+# is dropped (treated as finished, so the cooldown applies) and the next
+# slice is crawled, instead of paging through all ~45 pages of people we
+# already have. 0 disables it.
+CRAWLER_SLICE_SKIP_ALREADY_PERCENT = int(
+    os.environ.get("CRAWLER_SLICE_SKIP_ALREADY_PERCENT", "85")
+)
+CRAWLER_SLICE_SKIP_WINDOW_PAGES = max(
+    1, int(os.environ.get("CRAWLER_SLICE_SKIP_WINDOW_PAGES", "3"))
+)
 
 # How often the control heartbeat re-evaluates backlog/pause state and
 # considers dispatching the next search term. Deliberately much
